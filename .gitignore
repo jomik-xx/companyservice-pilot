@@ -1,0 +1,5 @@
+.env
+public_files/
+private_files/
+# Wenn später DB Dumps/Backups rein kommen:
+backups/
