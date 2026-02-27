@@ -1,6 +1,6 @@
 Name: tone_remediation
 Zweck: Korrektur-Prompt für Qualitäts-/Ton-Nachbesserung bei Retry (Repetition/Filler/Style)
-Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
+Letzte Änderung: 2026-02-27 (PROMPT-QA-TUNE1)
 Code-Stelle: Tone remediation (`generateReadyNow`, Retry-Branch `retryReason=quality`)
 
 Strict correction rewrite of the previous draft.
@@ -15,7 +15,7 @@ Else:
 Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and keep all key facts accurate.
 
 The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
-Target about {$targetWords} words and keep exactly {$sectionCount} sections.
+Target about {$targetWords} words and aim for {$sectionCount} sections (±1). Section size is a guideline, not a hard template.
 Repair structure if needed: keep at least three H5-style plain-text subheads (`##### ...`), keep one required anchor section (FO=Business impact, NO=Why it matters), and keep at least one plain-text bullet list (`- ...`).
 Do NOT add invented facts. Preserve meaning and publication tone.
 If transport requires structured fields, use them only as envelope and keep article plain text unchanged in body.

@@ -1,6 +1,6 @@
 Name: finish_rules
 Zweck: Repair-/Validator-Promptregeln für Struktur, Dateline, Artikel-Style und Transport-Kontrakt
-Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
+Letzte Änderung: 2026-02-27 (PROMPT-QA-TUNE1)
 Code-Stelle: Finish stage (`generateReadyNow`, Retry-Branch `retryReason=validator`)
 
 Fix: keep only article content, remove markdown wrappers, remove duplicate sections, remove learn-more from body.
@@ -26,7 +26,7 @@ Else:
 Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and keep all key facts accurate.
 
 The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
-Target about {$targetWords} words and keep exactly {$sectionCount} sections.
+Target about {$targetWords} words and aim for {$sectionCount} sections (±1). Section size is a guideline, not a hard template.
 Do NOT add invented facts. Preserve meaning and publication tone.
 If transport requires structured fields, use them as envelope only and keep article plain text unchanged in body.
 Quotes must remain exact from source; if no source quote exists, remove invented quote text.

@@ -1,6 +1,6 @@
 Name: fo_generate
 Zweck: Primärer Generate-Prompt für READY FO Artikel (fairsonline.org)
-Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
+Letzte Änderung: 2026-02-27 (PROMPT-QA-TUNE1)
 Code-Stelle: Generate core (`generateReadyNow`, FO-Branch)
 
 System prompt:
@@ -28,7 +28,7 @@ Hard rules:
 - Quotes must be exact from source; if not in source, do not invent quotes.
 - body MUST be {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines)
 - Target about {$targetWords} words.
-- Use exactly {$sectionCount} sections after the intro; each section ~{$sectionBudget} words.
+- Aim for {$sectionCount} sections after the intro (±1). Treat ~{$sectionBudget} words per section as a guideline, not a hard template.
 - Before returning output, silently re-check word count and self-correct into {$minWords}–{$maxWords}.
 - Do NOT invent facts. Use the source as truth.
 - Do NOT include any Learn more / CTA link text in body.
