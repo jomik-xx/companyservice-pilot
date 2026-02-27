@@ -1,0 +1,28 @@
+Name: tone_remediation
+Zweck: Korrektur-Prompt für Qualitäts-/Ton-Nachbesserung bei Retry (Repetition/Filler/Style)
+Letzte Änderung: 2026-02-27
+Code-Stelle: Tone remediation (`generateReadyNow`, Retry-Branch `retryReason=quality`)
+
+Strict correction rewrite of the previous draft.
+Quality fix is mandatory: remove repetition, filler, and duplicate sentence openings.
+Do not repeat words or phrases unnaturally. No filler. Use only real details from the source.
+Previous quality issues: {$lastQualityReasonsCsv}.
+
+[Length correction block applied in same retry pass]
+If previous words < {$minWords}:
+Expand the body to {$minWords}–{$maxWords} words, add more concrete detail, and add 1 extra section while keeping the same structure and facts.
+Else:
+Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and keep all key facts accurate.
+
+The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
+Target about {$targetWords} words and keep exactly {$sectionCount} sections.
+Do NOT add invented facts. Preserve meaning and publication tone.
+JSON OUTPUT (STRICT): single JSON object only; no ``` fences; no prefix/suffix text; first char '{' and last char '}'.
+Return ONLY valid JSON with keys: ai_title, body, meta_description, seo_keywords, learn_more_url.
+Do NOT include Learn more / CTA text in body.
+
+Original link: {$origLink}
+Original title: {$sourceTitle}
+
+PREVIOUS DRAFT BODY (HTML):
+{$body}

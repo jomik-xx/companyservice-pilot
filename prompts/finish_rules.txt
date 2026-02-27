@@ -1,0 +1,36 @@
+Name: finish_rules
+Zweck: Repair-/Validator-Promptregeln für Struktur, Dateline, JSON-Only und finale Kontrakt-Treue
+Letzte Änderung: 2026-02-27
+Code-Stelle: Finish stage (`generateReadyNow`, Retry-Branch `retryReason=validator`)
+
+Fix: output JSON only, remove markdown, remove duplicate sections, remove learn-more from body, keep only allowed HTML tags.
+First paragraph must be exactly <p><strong>SHERIDAN, WYOMING – {$today} –</strong> ...</p>.
+
+[Conditional block when validator issue includes missing_dateline_first_paragraph]
+RETRY FIX (MANDATORY):
+Your previous output failed validation because the first paragraph did not start with the required dateline.
+Return JSON only. In body.value, the VERY FIRST characters must be:
+<p><strong>SHERIDAN, WYOMING – {$today} –</strong>
+Then continue the sentence and the rest of the article.
+Do not output anything before that <p><strong>... line.
+
+Previous validator issues: {$lastValidatorReasonsCsv}.
+
+[Length correction block applied in same retry pass]
+If previous words < {$minWords}:
+Expand the body to {$minWords}–{$maxWords} words, add more concrete detail, and add 1 extra section while keeping the same structure and facts.
+Else:
+Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and keep all key facts accurate.
+
+The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
+Target about {$targetWords} words and keep exactly {$sectionCount} sections.
+Do NOT add invented facts. Preserve meaning and publication tone.
+JSON OUTPUT (STRICT): single JSON object only; no ``` fences; no prefix/suffix text; first char '{' and last char '}'.
+Return ONLY valid JSON with keys: ai_title, body, meta_description, seo_keywords, learn_more_url.
+Do NOT include Learn more / CTA text in body.
+
+Original link: {$origLink}
+Original title: {$sourceTitle}
+
+PREVIOUS DRAFT BODY (HTML):
+{$body}
