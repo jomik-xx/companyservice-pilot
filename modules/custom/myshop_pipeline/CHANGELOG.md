@@ -1,5 +1,13 @@
 # Changelog
 
+## pipeline-2026.02.28-01
+Date: 2026-02-28
+
+### Fixed
+- Dateline validator stability: deterministic dateline enforcement/reposition in publish finish to prevent late/missed dateline contract breaks.
+- Dateline quality gate now normalizes BOM/NBSP/whitespace before regex match to avoid hidden-character false negatives.
+- Dateline gate now validates against normalized body text (instead of a short prefix window), eliminating prefix-cut false negatives.
+
 ## pipeline-2026.02.26-01
 Date: 2026-02-26
 

@@ -5368,9 +5368,9 @@ final class MyShopPipelineCommands extends DrushCommands {
     $plainBody = preg_replace('/^\x{FEFF}/u', '', $plainBody) ?? $plainBody;
     $plainBody = str_replace("\xC2\xA0", ' ', $plainBody);
     $plainBody = preg_replace('/\s+/', ' ', $plainBody) ?? $plainBody;
-    $prefix = mb_substr(trim($plainBody), 0, 600);
+    $plainBody = trim($plainBody);
     $datelinePattern = '/SHERIDAN,\s*WYOMING\s*[–-]\s*[A-Za-z]+\s+\d{1,2},\s+\d{4}\s*[–-]/u';
-    if (!preg_match($datelinePattern, $prefix)) {
+    if (!preg_match($datelinePattern, $plainBody)) {
       $codes[] = 'dateline_format_invalid';
       $messages[] = 'Dateline format invalid or missing.';
     }
