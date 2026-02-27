@@ -5415,15 +5415,17 @@ final class MyShopPipelineCommands extends DrushCommands {
    * @command myshop:quality-check
    * @option nid READY node id
    * @option apply-state 1|0 apply blocked/needs_review state updates (default: 1)
+   * @option repair-taxonomy 1|0 auto-repair required taxonomy minimums before evaluation (default: 1)
    * @option mark-ready-on-pass 1|0 set ready_to_publish on PASS (default: 0)
    */
-  public function qualityCheck(array $options = ['nid' => 0, 'apply-state' => 1, 'mark-ready-on-pass' => 0]): void {
+  public function qualityCheck(array $options = ['nid' => 0, 'apply-state' => 1, 'repair-taxonomy' => 1, 'mark-ready-on-pass' => 0]): void {
     if (!$this->isQualityGatesEnabled()) {
       $this->io()->warning('Quality gates disabled by feature flag.');
       return;
     }
     $nid = (int) ($options['nid'] ?? 0);
     $applyState = ((int) ($options['apply-state'] ?? 1)) === 1;
+    $repairTaxonomy = ((int) ($options['repair-taxonomy'] ?? 1)) === 1;
     $markReady = ((int) ($options['mark-ready-on-pass'] ?? 0)) === 1;
     if ($nid <= 0) {
       $this->io()->error('Missing or invalid --nid.');
@@ -5433,6 +5435,19 @@ final class MyShopPipelineCommands extends DrushCommands {
     if (!$n || !in_array($n->bundle(), ['ready_article_fo', 'ready_article_no'], TRUE)) {
       $this->io()->error("nid={$nid} not found or not a READY node.");
       return;
+    }
+    $isFo = $n->bundle() === 'ready_article_fo';
+    if ($repairTaxonomy && $applyState) {
+      $tax = $this->repairRequiredTaxonomyForReview($n, $isFo);
+      if (!empty($tax['fixed'])) {
+        if ($n->hasField('field_dispatch_note')) {
+          $base = trim((string) ($n->get('field_dispatch_note')->value ?? ''));
+          $stamp = gmdate('Y-m-d\TH:i:s') . 'Z';
+          $n->set('field_dispatch_note', trim($base . ' taxonomy_min_repair;checked_at=' . $stamp . ';fixed=' . implode(',', $tax['fixed'])));
+        }
+        $n->save();
+        $this->io()->note('taxonomy_min_repair fixed=' . implode(',', $tax['fixed']));
+      }
     }
     $q = $this->evaluateQualityGates($n);
     $codes = implode(',', $q['codes']);
@@ -5473,6 +5488,87 @@ final class MyShopPipelineCommands extends DrushCommands {
     else {
       $this->io()->warning('quality-check FAIL nid=' . $nid);
     }
+  }
+
+  /**
+   * Repair required taxonomy minimums for READY nodes (FO/NO).
+   *
+   * @command myshop:repair-taxonomy-minimum
+   * @option site fo|no|both (default: both)
+   * @option limit Max nodes to inspect (default: 50)
+   * @option dry-run Show only what would change
+   */
+  public function repairTaxonomyMinimum(array $options = ['site' => 'both', 'limit' => 50, 'dry-run' => FALSE]): void {
+    $site = strtolower(trim((string) ($options['site'] ?? 'both')));
+    $limit = max(1, (int) ($options['limit'] ?? 50));
+    $dryRun = !empty($options['dry-run']);
+    $bundles = ['ready_article_fo', 'ready_article_no'];
+    if ($site === 'fo') {
+      $bundles = ['ready_article_fo'];
+    }
+    elseif ($site === 'no') {
+      $bundles = ['ready_article_no'];
+    }
+    elseif ($site !== 'both') {
+      $this->io()->error("Invalid --site '{$site}'. Use fo|no|both.");
+      return;
+    }
+
+    $ids = $this->entityTypeManager->getStorage('node')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('type', $bundles, 'IN')
+      ->condition('field_dispatch_status', ['needs_review', 'blocked'], 'IN')
+      ->sort('changed', 'ASC')
+      ->range(0, $limit)
+      ->execute();
+
+    $rows = [];
+    $changed = 0;
+    $taxCodeFilter = static function (array $codes): array {
+      $out = [];
+      foreach ($codes as $code) {
+        if (str_starts_with((string) $code, 'taxonomy_')) {
+          $out[] = (string) $code;
+        }
+      }
+      return $out;
+    };
+
+    foreach ($ids as $nid) {
+      $n = Node::load((int) $nid);
+      if (!$n) {
+        continue;
+      }
+      $isFo = $n->bundle() === 'ready_article_fo';
+      $before = $this->evaluateQualityGates($n);
+      $beforeTax = $taxCodeFilter(is_array($before['codes'] ?? NULL) ? $before['codes'] : []);
+      $repair = $this->repairRequiredTaxonomyForReview($n, $isFo);
+      $didChange = !empty($repair['fixed']);
+      if ($didChange && !$dryRun) {
+        if ($n->hasField('field_dispatch_note')) {
+          $base = trim((string) ($n->get('field_dispatch_note')->value ?? ''));
+          $stamp = gmdate('Y-m-d\TH:i:s') . 'Z';
+          $n->set('field_dispatch_note', trim($base . ' taxonomy_min_repair_batch;checked_at=' . $stamp . ';fixed=' . implode(',', $repair['fixed'])));
+        }
+        $n->save();
+        $changed++;
+      }
+      $after = $didChange && $dryRun ? $before : $this->evaluateQualityGates($n);
+      $afterTax = $taxCodeFilter(is_array($after['codes'] ?? NULL) ? $after['codes'] : []);
+      $nextAction = $this->getReviewNextAction($after);
+      $rows[] = (int) $n->id() . ' | ' . ($isFo ? 'fo' : 'no') . ' | '
+        . (!empty($beforeTax) ? implode(',', $beforeTax) : '-') . ' | '
+        . (!empty($repair['fixed']) ? implode(',', $repair['fixed']) : '-') . ' | '
+        . (!empty($afterTax) ? implode(',', $afterTax) : '-') . ' | '
+        . $nextAction . ' | '
+        . trim((string) $n->label());
+    }
+
+    $this->io()->writeln('nid | site | taxonomy_before | fixed_fields | taxonomy_after | next_action | title');
+    foreach ($rows as $line) {
+      $this->io()->writeln(str_replace('|', ' | ', $line));
+    }
+    $this->io()->success('repair-taxonomy-minimum done. rows=' . count($rows) . ' changed=' . $changed . ($dryRun ? ' (dry-run)' : ''));
   }
 
   /**
