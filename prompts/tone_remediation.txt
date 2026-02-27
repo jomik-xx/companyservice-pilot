@@ -1,6 +1,6 @@
 Name: tone_remediation
 Zweck: Korrektur-Prompt für Qualitäts-/Ton-Nachbesserung bei Retry (Repetition/Filler/Style)
-Letzte Änderung: 2026-02-27
+Letzte Änderung: 2026-02-27 (PR1b)
 Code-Stelle: Tone remediation (`generateReadyNow`, Retry-Branch `retryReason=quality`)
 
 Strict correction rewrite of the previous draft.
@@ -16,9 +16,9 @@ Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and k
 
 The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
 Target about {$targetWords} words and keep exactly {$sectionCount} sections.
+Repair structure if needed: keep at least three H5 subheads, keep one required anchor section (FO=Business impact, NO=Why it matters), and keep at least one bullet list.
 Do NOT add invented facts. Preserve meaning and publication tone.
-JSON OUTPUT (STRICT): single JSON object only; no ``` fences; no prefix/suffix text; first char '{' and last char '}'.
-Return ONLY valid JSON with keys: ai_title, body, meta_description, seo_keywords, learn_more_url.
+If transport requires structured fields, use them only as envelope and keep article HTML unchanged in body.
 Do NOT include Learn more / CTA text in body.
 
 Original link: {$origLink}
