@@ -1,0 +1,1 @@
+Knowledge upload artifacts are not versioned in this code repository: `knowledge/` work folders and `*.zip` bundles are treated as rebuildable build artifacts and must stay out of Git; keep canonical prompt/policy/runbook source files in tracked code/docs paths, and store generated upload bundles outside the repo (for example under `/opt/maintenance/knowledge_uploads/`).
