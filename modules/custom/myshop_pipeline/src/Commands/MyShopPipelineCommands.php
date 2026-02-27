@@ -2080,8 +2080,8 @@ final class MyShopPipelineCommands extends DrushCommands {
     }
 
     $system = $isFo
-      ? "You are a senior B2B journalist for fairsonline.org. Return valid JSON only."
-      : "You are an experienced consumer magazine editor for newsonline24.com. Return valid JSON only.";
+      ? "You are a senior B2B journalist for fairsonline.org."
+      : "You are an experienced consumer magazine editor for newsonline24.com.";
 
     $userBase = ($isFo
       ? "Write a professional B2B news article based ONLY on the source below.\n"
@@ -2091,7 +2091,9 @@ final class MyShopPipelineCommands extends DrushCommands {
     $userBase .= "Return a JSON object with EXACT keys:\n";
     $userBase .= "ai_title, body, meta_description, seo_keywords\n\n";
     $userBase .= "Format contract (strict):\n";
-    $userBase .= "- body starts with an H1 title line, then a dateline line:\n";
+    $userBase .= "- body is plain text only (no HTML tags)\n";
+    $userBase .= "- body line 1 is the title line\n";
+    $userBase .= "- body line 2 starts with dateline:\n";
     $userBase .= "  SHERIDAN, WYOMING – {$today} – [first sentence continues]\n";
     $hardLimits = $this->getWordLimits(!$isFo);
     $minWords = (int) $hardLimits['min'];
@@ -2106,10 +2108,12 @@ final class MyShopPipelineCommands extends DrushCommands {
     $userBase .= "- Avoid filler phrases such as: industry observers, in today's fast-paced world, this exciting development, redefining the future, notable surge.\n";
     $userBase .= "- Use a clear editorial headline, not a PR headline: specific, search-friendly, and free of hype.\n";
     $userBase .= "- Keep an editorial, readable voice.\n";
-    $userBase .= "- Include at least three H5 subheads and at least one bullet list.\n";
+    $userBase .= "- Include at least three H5-style subheads as lines starting with \"##### \".\n";
+    $userBase .= "- Include at least one bullet list with lines starting with \"- \".\n";
     $userBase .= "- One subhead must be " . ($isFo ? "Business impact" : "Why it matters") . " and explain market, user, or operational context using only source-grounded facts.\n";
     $userBase .= "- Add a short structured list with 3-5 source-grounded takeaways, requirements, or implications.\n";
-    $userBase .= "- Do not sound like a press release: avoid boasts, slogans, and company self-praise.\n\n";
+    $userBase .= "- Do not sound like a press release: avoid boasts, slogans, and company self-praise.\n";
+    $userBase .= "- Do not output markdown wrappers, code fences, or extra JSON in body.\n\n";
     $userBase .= $this->getStyleProfileInstructions($isFo) . "\n\n";
     $userBase .= "Original title: {$origTitle}\n";
     $userBase .= "Original link: {$origLink}\n";
@@ -2141,11 +2145,12 @@ final class MyShopPipelineCommands extends DrushCommands {
         $inputUser .= "Return ONLY valid JSON with keys: ai_title, body, meta_description, seo_keywords.\n";
         $inputUser .= "Keep claims source-grounded, avoid filler phrases, and aim for {$preferredMin}-{$preferredMax} words.\n";
         $inputUser .= "Hard rule: never return below {$minWords} words.\n";
-        $inputUser .= "Repair structure if needed: keep at least three H5 subheads, keep one " . ($isFo ? "Business impact" : "Why it matters") . " section, keep at least one bullet list, and remove PR-style hype.\n\n";
+        $inputUser .= "Keep BODY plain text only (no HTML tags).\n";
+        $inputUser .= "Repair structure if needed: keep at least three \"#####\" subheads, keep one " . ($isFo ? "Business impact" : "Why it matters") . " section, keep at least one \"-\" bullet list, and remove PR-style hype.\n\n";
         $inputUser .= $this->getStyleProfileInstructions($isFo) . "\n\n";
         $inputUser .= "Original link: {$origLink}\n";
         $inputUser .= "SOURCE (HTML/text):\n{$origHtml}\n\n";
-        $inputUser .= "PREVIOUS DRAFT BODY (HTML):\n{$body}\n";
+        $inputUser .= "PREVIOUS DRAFT BODY (PLAIN TEXT OR HTML):\n{$body}\n";
       }
 
       try {
@@ -2479,14 +2484,12 @@ final class MyShopPipelineCommands extends DrushCommands {
       $issues[] = "press_release_tone_detected ({$prHits})";
     }
 
-    preg_match_all('/<h5\b[^>]*>/i', $bodyHtml, $h5Matches);
-    $h5Count = count($h5Matches[0] ?? []);
+    $h5Count = $this->countH5LikeSections($bodyHtml);
     if ($h5Count < 3) {
       $issues[] = "weak_structure_h5 ({$h5Count}<3)";
     }
 
-    preg_match_all('/<(?:ul|ol)\b[^>]*>/i', $bodyHtml, $listMatches);
-    $bulletLists = count($listMatches[0] ?? []);
+    $bulletLists = $this->countBulletListsLike($bodyHtml);
     if ($bulletLists < 1) {
       $issues[] = 'missing_bullet_list';
     }
@@ -2515,6 +2518,47 @@ final class MyShopPipelineCommands extends DrushCommands {
       'source_overlap_pct' => $sourceOverlapPct,
       'numbers_missing' => $inventedNumbers,
     ];
+  }
+
+  /**
+   * Count H5-like sections in HTML or plain-text draft.
+   */
+  private function countH5LikeSections(string $body): int {
+    preg_match_all('/<h5\b[^>]*>/i', $body, $h5Matches);
+    $htmlCount = count($h5Matches[0] ?? []);
+    if ($htmlCount > 0) {
+      return $htmlCount;
+    }
+    preg_match_all('/^\s*#{5}\s+\S+/m', $body, $plainMatches);
+    return count($plainMatches[0] ?? []);
+  }
+
+  /**
+   * Count list blocks in HTML or plain-text draft.
+   */
+  private function countBulletListsLike(string $body): int {
+    preg_match_all('/<(?:ul|ol)\b[^>]*>/i', $body, $listMatches);
+    $htmlCount = count($listMatches[0] ?? []);
+    if ($htmlCount > 0) {
+      return $htmlCount;
+    }
+
+    $lines = preg_split('/\R/', $body) ?: [];
+    $blocks = 0;
+    $inList = FALSE;
+    foreach ($lines as $line) {
+      $isBullet = preg_match('/^\s*[-*]\s+\S+/', (string) $line) === 1;
+      if ($isBullet) {
+        if (!$inList) {
+          $blocks++;
+          $inList = TRUE;
+        }
+      }
+      else {
+        $inList = FALSE;
+      }
+    }
+    return $blocks;
   }
 
   /**
@@ -2612,7 +2656,12 @@ final class MyShopPipelineCommands extends DrushCommands {
       return $bodyHtml;
     }
 
-    // Fallback only: normalize if model returned a plain-text blob with no blocks.
+    // Convert plain text draft (title + dateline + ##### + bullets) into basic HTML.
+    if (!$this->containsHtmlTags($body)) {
+      $body = $this->convertPlainTextDraftToHtml($body);
+    }
+
+    // Fallback only: normalize if model returned an HTML/text blob with weak structure.
     if (!$this->hasReasonableHtmlStructure($body)) {
       $body = $this->normalizePublishBodyStructure($body);
     }
@@ -2758,6 +2807,13 @@ final class MyShopPipelineCommands extends DrushCommands {
   }
 
   /**
+   * Cheap HTML-tag detector used to branch plain-text conversion.
+   */
+  private function containsHtmlTags(string $body): bool {
+    return preg_match('/<\s*\/?\s*[a-z][^>]*>/i', $body) === 1;
+  }
+
+  /**
    * Restrict body HTML to the Basic HTML-safe subset used by this pipeline.
    */
   private function sanitizeBodyToAllowedTags(string $body): string {
@@ -2819,6 +2875,103 @@ final class MyShopPipelineCommands extends DrushCommands {
     }
 
     return trim($text);
+  }
+
+  /**
+   * Convert plain text output (title/dateline/h5/bullets) to Basic HTML.
+   */
+  private function convertPlainTextDraftToHtml(string $text): string {
+    $raw = str_replace(["\r\n", "\r"], "\n", trim($text));
+    if ($raw === '') {
+      return $text;
+    }
+
+    $lines = preg_split('/\n+/', $raw) ?: [];
+    $out = [];
+    $paragraph = [];
+    $listItems = [];
+    $titleDone = FALSE;
+
+    $flushParagraph = static function () use (&$paragraph, &$out): void {
+      if (empty($paragraph)) {
+        return;
+      }
+      $joined = trim(implode(' ', $paragraph));
+      if ($joined !== '') {
+        $out[] = '<p>' . htmlspecialchars($joined, ENT_QUOTES) . '</p>';
+      }
+      $paragraph = [];
+    };
+    $flushList = static function () use (&$listItems, &$out): void {
+      if (empty($listItems)) {
+        return;
+      }
+      $list = '<ul>';
+      foreach ($listItems as $item) {
+        $list .= '<li>' . htmlspecialchars(trim($item), ENT_QUOTES) . '</li>';
+      }
+      $list .= '</ul>';
+      $out[] = $list;
+      $listItems = [];
+    };
+
+    foreach ($lines as $lineRaw) {
+      $line = trim((string) $lineRaw);
+      if ($line === '') {
+        $flushParagraph();
+        $flushList();
+        continue;
+      }
+
+      if (!$titleDone) {
+        $title = preg_replace('/^\s*#+\s*/', '', $line) ?? $line;
+        $out[] = '<h1>' . htmlspecialchars(trim($title), ENT_QUOTES) . '</h1>';
+        $titleDone = TRUE;
+        continue;
+      }
+
+      if (preg_match('/^\s*#{5}\s+(.+)$/', $line, $m)) {
+        $flushParagraph();
+        $flushList();
+        $out[] = '<h5><strong>' . htmlspecialchars(trim((string) $m[1]), ENT_QUOTES) . '</strong></h5>';
+        continue;
+      }
+
+      if (preg_match('/^\s*[-*]\s+(.+)$/', $line, $m)) {
+        $flushParagraph();
+        $listItems[] = (string) $m[1];
+        continue;
+      }
+
+      if (preg_match('/^SHERIDAN,\s*WYOMING\s*[–-]\s*([^–\n]+)\s*[–-]\s*(.*)$/u', $line, $m)) {
+        $flushParagraph();
+        $flushList();
+        $datePart = trim((string) $m[1]);
+        $rest = trim((string) $m[2]);
+        $p = '<p><strong>SHERIDAN, WYOMING – ' . htmlspecialchars($datePart, ENT_QUOTES) . ' –</strong>';
+        if ($rest !== '') {
+          $p .= ' ' . htmlspecialchars($rest, ENT_QUOTES);
+        }
+        $p .= '</p>';
+        $out[] = $p;
+        continue;
+      }
+
+      if (preg_match('/^SHERIDAN,\s*WYOMING/i', $line)) {
+        $flushParagraph();
+        $flushList();
+        $out[] = '<p><strong>' . htmlspecialchars($line, ENT_QUOTES) . '</strong></p>';
+        continue;
+      }
+
+      $flushList();
+      $paragraph[] = $line;
+    }
+
+    $flushParagraph();
+    $flushList();
+
+    return trim(implode("\n", $out));
   }
 
   /**
@@ -4910,14 +5063,15 @@ final class MyShopPipelineCommands extends DrushCommands {
     $result['promo_before'] = $this->countPromotionalPhraseHits($bodyHtml);
 
     $requiredAngle = $isFo ? 'Business impact' : 'Why it matters';
-    $prompt = 'Rewrite the CURRENT BODY into a neutral editorial article without changing facts. Return JSON only with keys body and notes.' . "\n";
+    $prompt = 'Rewrite the CURRENT BODY into a neutral editorial article without changing facts. Return JSON with keys body and notes.' . "\n";
     $prompt .= 'Hard rules:' . "\n";
     $prompt .= '- Use only facts already present in CURRENT BODY or SOURCE.' . "\n";
     $prompt .= '- Do not add new numbers, prices, dates, customer names, product specs, or market claims.' . "\n";
     $prompt .= '- If you keep any direct quote, keep the quoted words exactly unchanged.' . "\n";
     $prompt .= '- Remove promotional wording and self-congratulatory phrasing.' . "\n";
     $prompt .= '- Increase editorial distance from source wording by changing sentence structure, order, and phrasing.' . "\n";
-    $prompt .= '- Keep or restore at least 3 H5 headings, at least 1 bullet list, and the required section "' . $requiredAngle . '".' . "\n";
+    $prompt .= '- Keep BODY plain text only (no HTML tags).' . "\n";
+    $prompt .= '- Keep or restore at least 3 H5-style subheads as lines starting with "##### ", at least 1 bullet list with lines starting with "- ", and the required section "' . $requiredAngle . '".' . "\n";
     $prompt .= '- Preserve dateline compatibility for later deterministic finish.' . "\n\n";
     if (!empty($quotes)) {
       $prompt .= 'Protected quotes (if reused, copy exactly):\n';
@@ -4927,7 +5081,7 @@ final class MyShopPipelineCommands extends DrushCommands {
       $prompt .= "\n";
     }
     $prompt .= 'CURRENT TITLE:\n' . trim((string) $n->label()) . "\n\n";
-    $prompt .= 'CURRENT BODY HTML:\n' . $bodyHtml . "\n\n";
+    $prompt .= 'CURRENT BODY:\n' . $bodyHtml . "\n\n";
     $prompt .= 'SOURCE TEXT:\n' . $sourceText;
 
     try {
@@ -4939,7 +5093,7 @@ final class MyShopPipelineCommands extends DrushCommands {
         'json' => [
           'model' => $model,
           'input' => [
-            ['role' => 'system', 'content' => $isFo ? 'You are a senior B2B editor. Return valid JSON only.' : 'You are a senior consumer news editor. Return valid JSON only.'],
+            ['role' => 'system', 'content' => $isFo ? 'You are a senior B2B editor.' : 'You are a senior consumer news editor.'],
             ['role' => 'user', 'content' => $prompt],
           ],
           'text' => ['format' => ['type' => 'json_object']],

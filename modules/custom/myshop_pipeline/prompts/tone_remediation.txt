@@ -16,13 +16,14 @@ Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and k
 
 The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
 Target about {$targetWords} words and keep exactly {$sectionCount} sections.
-Repair structure if needed: keep at least three H5 subheads, keep one required anchor section (FO=Business impact, NO=Why it matters), and keep at least one bullet list.
+Repair structure if needed: keep at least three H5-style plain-text subheads (`##### ...`), keep one required anchor section (FO=Business impact, NO=Why it matters), and keep at least one plain-text bullet list (`- ...`).
 Do NOT add invented facts. Preserve meaning and publication tone.
-If transport requires structured fields, use them only as envelope and keep article HTML unchanged in body.
+If transport requires structured fields, use them only as envelope and keep article plain text unchanged in body.
 Do NOT include Learn more / CTA text in body.
+Do NOT output HTML tags, Markdown wrappers, JSON fragments, or code fences.
 
 Original link: {$origLink}
 Original title: {$sourceTitle}
 
-PREVIOUS DRAFT BODY (HTML):
+PREVIOUS DRAFT BODY (PLAIN TEXT):
 {$body}

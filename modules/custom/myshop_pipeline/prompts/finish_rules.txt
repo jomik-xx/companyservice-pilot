@@ -3,18 +3,19 @@ Zweck: Repair-/Validator-Promptregeln für Struktur, Dateline, Artikel-Style und
 Letzte Änderung: 2026-02-27 (PR1b)
 Code-Stelle: Finish stage (`generateReadyNow`, Retry-Branch `retryReason=validator`)
 
-Fix: keep only article content, remove markdown wrappers, remove duplicate sections, remove learn-more from body, keep only allowed HTML tags.
-Article style is mandatory: H1 first, then dateline first paragraph, then at least three H5 subheads and at least one bullet list.
+Fix: keep only article content, remove markdown wrappers, remove duplicate sections, remove learn-more from body.
+Article style is mandatory in plain text: title line first, then dateline line, then at least three H5-style subheads (`##### ...`) and at least one bullet list (`- ...`).
 Keep one required anchor section: FO="Business impact", NO="Why it matters".
-First paragraph must be exactly <p><strong>SHERIDAN, WYOMING – {$today} –</strong> ...</p>.
+Second line must start exactly with SHERIDAN, WYOMING – {$today} – ...
 
 [Conditional block when validator issue includes missing_dateline_first_paragraph]
 RETRY FIX (MANDATORY):
-Your previous output failed validation because the first paragraph did not start with the required dateline.
-In the article body, the VERY FIRST characters must be:
-<p><strong>SHERIDAN, WYOMING – {$today} –</strong>
+Your previous output failed validation because the dateline placement was wrong.
+The body must follow this top order:
+1) line 1: title
+2) line 2 starts with: SHERIDAN, WYOMING – {$today} –
 Then continue the sentence and the rest of the article.
-Do not output anything before that <p><strong>... line.
+Do not output anything before the title line.
 
 Previous validator issues: {$lastValidatorReasonsCsv}.
 
@@ -27,12 +28,13 @@ Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and k
 The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).
 Target about {$targetWords} words and keep exactly {$sectionCount} sections.
 Do NOT add invented facts. Preserve meaning and publication tone.
-If transport requires structured fields, use them as envelope only and keep article HTML unchanged in body.
+If transport requires structured fields, use them as envelope only and keep article plain text unchanged in body.
 Quotes must remain exact from source; if no source quote exists, remove invented quote text.
 Do NOT include Learn more / CTA text in body.
+Do NOT output HTML tags, JSON fragments, or code fences.
 
 Original link: {$origLink}
 Original title: {$sourceTitle}
 
-PREVIOUS DRAFT BODY (HTML):
+PREVIOUS DRAFT BODY (PLAIN TEXT):
 {$body}
