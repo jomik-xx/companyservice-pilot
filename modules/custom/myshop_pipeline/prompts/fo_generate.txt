@@ -1,6 +1,6 @@
 Name: fo_generate
 Zweck: Primärer Generate-Prompt für READY FO Artikel (fairsonline.org)
-Letzte Änderung: 2026-02-27 (PR1b)
+Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
 Code-Stelle: Generate core (`generateReadyNow`, FO-Branch)
 
 System prompt:

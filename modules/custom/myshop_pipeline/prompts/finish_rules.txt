@@ -1,6 +1,6 @@
 Name: finish_rules
 Zweck: Repair-/Validator-Promptregeln für Struktur, Dateline, Artikel-Style und Transport-Kontrakt
-Letzte Änderung: 2026-02-27 (PR1b)
+Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
 Code-Stelle: Finish stage (`generateReadyNow`, Retry-Branch `retryReason=validator`)
 
 Fix: keep only article content, remove markdown wrappers, remove duplicate sections, remove learn-more from body.

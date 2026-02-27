@@ -1,6 +1,6 @@
 Name: tone_remediation
 Zweck: Korrektur-Prompt für Qualitäts-/Ton-Nachbesserung bei Retry (Repetition/Filler/Style)
-Letzte Änderung: 2026-02-27 (PR1b)
+Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
 Code-Stelle: Tone remediation (`generateReadyNow`, Retry-Branch `retryReason=quality`)
 
 Strict correction rewrite of the previous draft.

@@ -1,6 +1,6 @@
 Name: no_generate
 Zweck: Primärer Generate-Prompt für READY NO Artikel (newsonline24.com)
-Letzte Änderung: 2026-02-27 (PR1b)
+Letzte Änderung: 2026-02-27 (PROMPT-FMT1)
 Code-Stelle: Generate core (`generateReadyNow`, NO-Branch)
 
 System prompt:
