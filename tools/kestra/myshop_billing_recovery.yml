@@ -1,0 +1,65 @@
+id: myshop_billing_recovery
+namespace: myshop.pipeline
+description: "Recovery flow after billing returns: clear OpenAI blocks, run FO/NO generate, run quality-checks, write report."
+disabled: true
+labels:
+  scheduler: kestra
+  pipeline: myshop
+  purpose: billing_recovery
+
+tasks:
+  - id: billing_recovery_run
+    type: io.kestra.plugin.scripts.shell.Commands
+    taskRunner:
+      type: io.kestra.plugin.core.runner.Process
+    timeout: PT40M
+    warningOnStdErr: true
+    commands:
+      - >-
+        bash -lc 'set -euo pipefail;
+        TS="$(date -u +%F)";
+        REPORT="/opt/maintenance/reports/ticketOPS-BILLING-RECOVER1_flow_run_${TS}.md";
+        TMPDIR="/tmp/ops_billing_recover1";
+        mkdir -p "$TMPDIR";
+        echo "# OPS-BILLING-RECOVER1 Flow Run" > "$REPORT";
+        echo "run_at_utc: $(date -u +%FT%TZ)" >> "$REPORT";
+        echo "" >> "$REPORT";
+        echo "## Steps" >> "$REPORT";
+        echo "- clear billing/circuit flags" >> "$REPORT";
+        echo "- auto-select 1 FO + 1 NO candidate" >> "$REPORT";
+        echo "- run generate for FO/NO" >> "$REPORT";
+        echo "- run quality-check for FO/NO" >> "$REPORT";
+        echo "" >> "$REPORT";
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com state:delete myshop_pipeline.openai_billing_blocked -y";
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com state:delete myshop_pipeline.openai_circuit_breaker -y";
+        FO_NID="$(docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php php:eval \"\\$ids=\\Drupal::entityQuery(\\\"node\\\")->accessCheck(FALSE)->condition(\\\"type\\\",\\\"ready_article_fo\\\")->condition(\\\"field_openai_batch_status\\\",[\\\"new\\\",\\\"failed\\\"],\\\"IN\\\")->sort(\\\"changed\\\",\\\"DESC\\\")->range(0,1)->execute(); \\$nid=0; foreach (\\$ids as \\$id) { \\$nid=(int)\\$id; break; } echo \\$nid;\"")";
+        NO_NID="$(docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php php:eval \"\\$ids=\\Drupal::entityQuery(\\\"node\\\")->accessCheck(FALSE)->condition(\\\"type\\\",\\\"ready_article_no\\\")->condition(\\\"field_openai_batch_status\\\",[\\\"new\\\",\\\"failed\\\"],\\\"IN\\\")->sort(\\\"changed\\\",\\\"DESC\\\")->range(0,1)->execute(); \\$nid=0; foreach (\\$ids as \\$id) { \\$nid=(int)\\$id; break; } echo \\$nid;\"")";
+        echo "selected_fo_nid=${FO_NID}" | tee "$TMPDIR/selection.log";
+        echo "selected_no_nid=${NO_NID}" | tee -a "$TMPDIR/selection.log";
+        if [ "${FO_NID}" = "0" ] || [ "${NO_NID}" = "0" ]; then
+          echo "candidate_selection_failed=1" >> "$REPORT";
+          cat "$TMPDIR/selection.log" >> "$REPORT";
+          exit 1;
+        fi;
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com myshop:generate-ready-now ${FO_NID}" | tee "$TMPDIR/generate_fo.log";
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com myshop:generate-ready-now ${NO_NID}" | tee "$TMPDIR/generate_no.log";
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com myshop:quality-check --nid=${FO_NID} --apply-state=0" | tee "$TMPDIR/qc_fo.log";
+        docker exec t24-hub-php sh -lc "cd /var/www/html && php -d memory_limit=1024M vendor/bin/drush.php --uri=https://myshop7.com myshop:quality-check --nid=${NO_NID} --apply-state=0" | tee "$TMPDIR/qc_no.log";
+        {
+          echo "";
+          echo "## Selection";
+          cat "$TMPDIR/selection.log";
+          echo "";
+          echo "## Generate FO";
+          sed -n "1,80p" "$TMPDIR/generate_fo.log";
+          echo "";
+          echo "## Generate NO";
+          sed -n "1,80p" "$TMPDIR/generate_no.log";
+          echo "";
+          echo "## Quality FO";
+          sed -n "1,80p" "$TMPDIR/qc_fo.log";
+          echo "";
+          echo "## Quality NO";
+          sed -n "1,80p" "$TMPDIR/qc_no.log";
+        } >> "$REPORT";
+        echo "report_written=${REPORT}"'
