@@ -801,6 +801,55 @@ final class MyShopPipelineCommands extends DrushCommands {
   }
 
   /**
+   * Get persisted billing/quota block state.
+   *
+   * @return array{blocked:int,reason:string,updated_at:int}
+   */
+  private function getOpenaiBillingBlockState(): array {
+    $out = ['blocked' => 0, 'reason' => '', 'updated_at' => 0];
+    try {
+      $raw = \Drupal::state()->get('myshop_pipeline.openai_billing_blocked', []);
+      if (is_array($raw)) {
+        $out['blocked'] = !empty($raw['blocked']) ? 1 : 0;
+        $out['reason'] = trim((string) ($raw['reason'] ?? ''));
+        $out['updated_at'] = (int) ($raw['updated_at'] ?? 0);
+      }
+    }
+    catch (\Throwable $e) {
+      // keep defaults
+    }
+    return $out;
+  }
+
+  /**
+   * Persist billing/quota block state (No-OpenAI mode switch).
+   */
+  private function setOpenaiBillingBlocked(bool $blocked, string $reason = ''): void {
+    try {
+      \Drupal::state()->set('myshop_pipeline.openai_billing_blocked', [
+        'blocked' => $blocked ? 1 : 0,
+        'reason' => trim($reason),
+        'updated_at' => time(),
+      ]);
+    }
+    catch (\Throwable $e) {
+      // ignore
+    }
+  }
+
+  /**
+   * True when No-OpenAI mode is active due to billing/quota.
+   */
+  private function isOpenaiBillingBlocked(): bool {
+    $state = $this->getOpenaiBillingBlockState();
+    if (!empty($state['blocked'])) {
+      return TRUE;
+    }
+    $cb = $this->getOpenaiCircuitBreakerState();
+    return $this->isQuotaExhaustedReason((string) ($cb['reason'] ?? ''));
+  }
+
+  /**
    * Approximate token estimate from rendered body content.
    */
   private function estimateTokensFromBody(string $bodyHtml): int {
@@ -2021,6 +2070,20 @@ final class MyShopPipelineCommands extends DrushCommands {
       $this->io()->error("Missing OpenAI API key. Ensure key.openai_api_key is configured to read /run/secrets/openai_api_key (or set OPENAI_API_KEY as a fallback).");
       return;
     }
+    if ($this->isOpenaiBillingBlocked()) {
+      $msg = 'OpenAI unavailable: insufficient_quota';
+      $this->io()->warning($msg);
+      if (!$dry) {
+        if ($n->hasField('field_openai_batch_status')) {
+          $n->set('field_openai_batch_status', 'failed');
+        }
+        if ($n->hasField('field_openai_batch_error')) {
+          $n->set('field_openai_batch_error', $msg);
+        }
+        $n->save();
+      }
+      return;
+    }
     if ($this->isOpenaiCircuitBreakerOpen()) {
       $cb = $this->getOpenaiCircuitBreakerState();
       $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $cb['until']);
@@ -2178,6 +2241,7 @@ final class MyShopPipelineCommands extends DrushCommands {
         $respBody = $e->getResponse() ? (string) $e->getResponse()->getBody() : '';
         $reasonText = trim($msg . ' ' . $respBody);
         if ($code === 429 && $this->isQuotaExhaustedReason($reasonText)) {
+          $this->setOpenaiBillingBlocked(TRUE, 'insufficient_quota');
           $trip = $this->tripOpenaiCircuitBreaker('insufficient_quota');
           $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $trip['until']);
           $lastErr = "OpenAI request failed: insufficient_quota; circuit_breaker_until={$untilIso}";
@@ -4771,7 +4835,18 @@ final class MyShopPipelineCommands extends DrushCommands {
   /**
    * Suggest the next review action from quality-gate codes.
    */
-  private function getReviewNextAction(array $quality): string {
+  private function getReviewNextAction(array $quality, ?Node $ready = NULL): string {
+    if ($ready && $this->isOpenaiBillingBlocked()) {
+      $batchStatus = $ready->hasField('field_openai_batch_status')
+        ? trim((string) ($ready->get('field_openai_batch_status')->value ?? ''))
+        : '';
+      $batchErr = $ready->hasField('field_openai_batch_error')
+        ? strtolower(trim((string) ($ready->get('field_openai_batch_error')->value ?? '')))
+        : '';
+      if (in_array($batchStatus, ['new', 'failed', 'in_progress'], TRUE) || str_contains($batchErr, 'insufficient_quota')) {
+        return 'wait_billing';
+      }
+    }
     if (!empty($quality['pass'])) {
       return 'mark_ready';
     }
@@ -5027,6 +5102,10 @@ final class MyShopPipelineCommands extends DrushCommands {
       $result['error'] = 'tone_remediation_disabled';
       return $result;
     }
+    if ($this->isOpenaiBillingBlocked()) {
+      $result['error'] = 'openai_unavailable_insufficient_quota';
+      return $result;
+    }
     if ($this->isOpenaiCircuitBreakerOpen()) {
       $state = $this->getOpenaiCircuitBreakerState();
       $result['error'] = 'circuit_breaker_active_until=' . gmdate('Y-m-d\TH:i:s\Z', (int) ($state['until'] ?? 0));
@@ -5107,6 +5186,7 @@ final class MyShopPipelineCommands extends DrushCommands {
       $respBody = $e->getResponse() ? (string) $e->getResponse()->getBody() : '';
       $reasonText = trim($msg . ' ' . $respBody);
       if ($code === 429 && $this->isQuotaExhaustedReason($reasonText)) {
+        $this->setOpenaiBillingBlocked(TRUE, 'insufficient_quota');
         $trip = $this->tripOpenaiCircuitBreaker('insufficient_quota');
         $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $trip['until']);
         $result['error'] = 'tone_request_failed_insufficient_quota_until_' . $untilIso;
@@ -5555,7 +5635,7 @@ final class MyShopPipelineCommands extends DrushCommands {
       }
       $after = $didChange && $dryRun ? $before : $this->evaluateQualityGates($n);
       $afterTax = $taxCodeFilter(is_array($after['codes'] ?? NULL) ? $after['codes'] : []);
-      $nextAction = $this->getReviewNextAction($after);
+      $nextAction = $this->getReviewNextAction($after, $n);
       $rows[] = (int) $n->id() . ' | ' . ($isFo ? 'fo' : 'no') . ' | '
         . (!empty($beforeTax) ? implode(',', $beforeTax) : '-') . ' | '
         . (!empty($repair['fixed']) ? implode(',', $repair['fixed']) : '-') . ' | '
@@ -5617,7 +5697,7 @@ final class MyShopPipelineCommands extends DrushCommands {
       $bundleSite = $n->bundle() === 'ready_article_no' ? 'no' : 'fo';
       $reasons = $this->getReviewReasons($n);
       $quality = $this->isQualityGatesEnabled() ? $this->evaluateQualityGates($n) : ['pass' => FALSE, 'codes' => [], 'messages' => []];
-      $nextAction = $this->getReviewNextAction($quality);
+      $nextAction = $this->getReviewNextAction($quality, $n);
       $gateCodes = !empty($quality['codes']) ? implode(',', $quality['codes']) : '-';
       $priorityBase = !empty($quality['pass']) ? 3 : ($state === 'blocked' ? 2 : 1);
       $priority = $priorityBase * 100000 + min($ageMin, 99999);
@@ -5799,6 +5879,10 @@ final class MyShopPipelineCommands extends DrushCommands {
   public function remediateTone(array $options = ['site' => 'both', 'limit' => 10, 'dry-run' => FALSE, 'model' => 'gpt-4o-mini']): void {
     if (!$this->isToneRemediationEnabled()) {
       $this->io()->warning('Tone remediation disabled by feature flag.');
+      return;
+    }
+    if ($this->isOpenaiBillingBlocked()) {
+      $this->io()->warning('OpenAI unavailable: insufficient_quota');
       return;
     }
     $site = strtolower(trim((string) ($options['site'] ?? 'both')));
@@ -6108,6 +6192,8 @@ final class MyShopPipelineCommands extends DrushCommands {
     $cb = $this->getOpenaiCircuitBreakerState();
     $cbOpen = ((int) $cb['until']) > time();
     $cbUntil = $cbOpen ? gmdate('Y-m-d\\TH:i:s\\Z', (int) $cb['until']) : '-';
+    $billingBlocked = $this->isOpenaiBillingBlocked();
+    $billingState = $this->getOpenaiBillingBlockState();
 
     $lines = [];
     $lines[] = '# MyShop Ops Daily Report';
@@ -6123,8 +6209,15 @@ final class MyShopPipelineCommands extends DrushCommands {
     $lines[] = '- estimated_tokens_generated: ' . $estimatedTokens;
     $lines[] = '- retry_budget_hourly_cap: ' . $retrySnap['cap'];
     $lines[] = '- retry_budget_hourly_used: ' . $retrySnap['used'];
+    $lines[] = '- blocked_by_billing: ' . ($billingBlocked ? '1' : '0');
     $lines[] = '- circuit_breaker_open: ' . ($cbOpen ? '1' : '0');
     $lines[] = '- circuit_breaker_until_utc: ' . $cbUntil;
+    if (!empty($billingState['updated_at'])) {
+      $lines[] = '- billing_blocked_updated_at_utc: ' . gmdate('Y-m-d\\TH:i:s\\Z', (int) $billingState['updated_at']);
+    }
+    if (trim((string) $billingState['reason']) !== '') {
+      $lines[] = '- billing_block_reason: ' . trim((string) $billingState['reason']);
+    }
     if (trim((string) $cb['reason']) !== '') {
       $lines[] = '- circuit_breaker_reason: ' . trim((string) $cb['reason']);
     }
@@ -6278,6 +6371,11 @@ final class MyShopPipelineCommands extends DrushCommands {
     $skippedRetryHourlyCap = 0;
     $skippedPermanentBlocked = 0;
     $retryExhausted = 0;
+    $billingBlockedAtCycle = $this->isOpenaiBillingBlocked();
+    if ($billingBlockedAtCycle) {
+      $this->io()->warning('OpenAI unavailable: insufficient_quota; generation paused this cycle.');
+      $readyLimit = 0;
+    }
     $circuitOpenAtCycle = $this->isOpenaiCircuitBreakerOpen();
     if ($circuitOpenAtCycle) {
       $cb = $this->getOpenaiCircuitBreakerState();
@@ -6398,6 +6496,7 @@ final class MyShopPipelineCommands extends DrushCommands {
       "run-cycle done. promoted={$promoted}, generated={$generated}, recovery="
       . (int) ($recoverySummary['recovered'] ?? 0)
       . ", dispatch=" . ($dispatch ? 'on' : 'off')
+      . ", blocked_by_billing=" . ($billingBlockedAtCycle ? '1' : '0')
     );
   }
 
