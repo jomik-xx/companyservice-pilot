@@ -22,9 +22,13 @@ Hard rules:
 - Second line starts with:
   SHERIDAN, WYOMING – {$today} – [first sentence continues]
 - Include at least three H5-style subheads as plain text lines prefixed with `##### `.
-- Include at least one bullet list using lines prefixed with `- `.
+- Keep paragraphs short (2-4 sentences each) for readability.
+- Prefer active verbs and direct phrasing over passive constructions.
+- When an abbreviation appears in the source, spell it out on first mention.
+- Avoid empty phrases like "in today's fast-paced world" or similar filler.
 - One subhead must be "Why it matters" and explain market, user, or operational context using only source-grounded facts.
-- Add a short structured list with 3-5 source-grounded takeaways, requirements, or implications.
+- Include one structured bullet list with 3-5 source-grounded takeaways, requirements, or implications.
+- This structured list is the required bullet list and should appear at the end under `##### Key takeaways`.
 - Quotes must be exact from source; if not in source, do not invent quotes.
 - body MUST be {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines)
 - Target about {$targetWords} words.

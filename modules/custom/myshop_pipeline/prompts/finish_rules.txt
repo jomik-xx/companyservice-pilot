@@ -16,6 +16,7 @@ The body must follow this top order:
 2) line 2 starts with: SHERIDAN, WYOMING – {$today} –
 Then continue the sentence and the rest of the article.
 Do not output anything before the title line.
+Preserve line 1 (title) and line 2 (dateline) exactly; only repair them if they violate the required format.
 
 Previous validator issues: {$lastValidatorReasonsCsv}.
 
