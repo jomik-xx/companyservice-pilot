@@ -5657,8 +5657,48 @@ final class MyShopPipelineCommands extends DrushCommands {
    * @command myshop:review-queue
    * @option site fo|no|both (default: both)
    * @option limit Max rows to print (default: 50)
+   * @option exclude-wait-billing 1|0 hide wait_billing items (default: 1)
    */
-  public function reviewQueue(array $options = ['site' => 'both', 'limit' => 50]): void {
+  public function reviewQueue(array $options = ['site' => 'both', 'limit' => 50, 'exclude-wait-billing' => 1]): void {
+    if (!$this->isReviewQueueEnabled()) {
+      $this->io()->warning('Review queue command disabled by feature flag.');
+      return;
+    }
+    $site = strtolower(trim((string) ($options['site'] ?? 'both')));
+    $limit = max(1, (int) ($options['limit'] ?? 50));
+    $excludeWaitBilling = ((int) ($options['exclude-wait-billing'] ?? 1)) === 1;
+    $bundles = ['ready_article_fo', 'ready_article_no'];
+    if ($site === 'fo') {
+      $bundles = ['ready_article_fo'];
+    }
+    elseif ($site === 'no') {
+      $bundles = ['ready_article_no'];
+    }
+    elseif ($site !== 'both') {
+      $this->io()->error("Invalid --site '{$site}'. Use fo|no|both.");
+      return;
+    }
+
+    $rows = $this->collectReviewQueueRows($bundles, $limit, $excludeWaitBilling, FALSE);
+    $this->io()->writeln('nid | site | state | next_action | gate_codes | age_min | title | reasons | remote');
+    foreach ($rows as $r) {
+      $line = $r['nid'] . ' | ' . $r['site'] . ' | ' . $r['state'] . ' | ' . $r['next_action'] . ' | ' . $r['gate_codes'] . ' | ' . $r['age_min']
+        . ' | ' . str_replace('|', '/', $r['title'])
+        . ' | ' . str_replace('|', '/', (string) $r['reasons'])
+        . ' | ' . $r['remote'];
+      $this->io()->writeln($line);
+    }
+    $this->io()->success('review-queue done. rows=' . count($rows) . ' site=' . $site . ' exclude_wait_billing=' . ($excludeWaitBilling ? '1' : '0'));
+  }
+
+  /**
+   * Billing-blocked review queue (wait_billing only).
+   *
+   * @command myshop:review-queue-billing
+   * @option site fo|no|both (default: both)
+   * @option limit Max rows to print (default: 50)
+   */
+  public function reviewQueueBilling(array $options = ['site' => 'both', 'limit' => 50]): void {
     if (!$this->isReviewQueueEnabled()) {
       $this->io()->warning('Review queue command disabled by feature flag.');
       return;
@@ -5677,13 +5717,36 @@ final class MyShopPipelineCommands extends DrushCommands {
       return;
     }
 
-    $ids = $this->entityTypeManager->getStorage('node')->getQuery()
+    $rows = $this->collectReviewQueueRows($bundles, $limit, FALSE, TRUE);
+    $this->io()->writeln('nid | site | state | next_action | gate_codes | age_min | title | reasons | remote');
+    foreach ($rows as $r) {
+      $line = $r['nid'] . ' | ' . $r['site'] . ' | ' . $r['state'] . ' | ' . $r['next_action'] . ' | ' . $r['gate_codes'] . ' | ' . $r['age_min']
+        . ' | ' . str_replace('|', '/', $r['title'])
+        . ' | ' . str_replace('|', '/', (string) $r['reasons'])
+        . ' | ' . $r['remote'];
+      $this->io()->writeln($line);
+    }
+    $this->io()->success('review-queue-billing done. rows=' . count($rows) . ' site=' . $site);
+  }
+
+  /**
+   * Collect and optionally filter review queue rows.
+   *
+   * @return array<int,array<string,mixed>>
+   */
+  private function collectReviewQueueRows(array $bundles, int $limit, bool $excludeWaitBilling, bool $onlyWaitBilling): array {
+    $query = $this->entityTypeManager->getStorage('node')->getQuery()
       ->accessCheck(FALSE)
       ->condition('type', $bundles, 'IN')
-      ->condition('field_dispatch_status', ['needs_review', 'blocked'], 'IN')
-      ->sort('changed', 'ASC')
-      ->range(0, $limit * 4)
-      ->execute();
+      ->condition('field_dispatch_status', ['needs_review', 'blocked'], 'IN');
+    if ($onlyWaitBilling) {
+      // Billing-blocked items are usually the most recently touched failed items.
+      $query->sort('changed', 'DESC')->range(0, max(500, $limit * 40));
+    }
+    else {
+      $query->sort('changed', 'ASC')->range(0, $limit * 10);
+    }
+    $ids = $query->execute();
 
     $rows = [];
     $now = time();
@@ -5698,6 +5761,12 @@ final class MyShopPipelineCommands extends DrushCommands {
       $reasons = $this->getReviewReasons($n);
       $quality = $this->isQualityGatesEnabled() ? $this->evaluateQualityGates($n) : ['pass' => FALSE, 'codes' => [], 'messages' => []];
       $nextAction = $this->getReviewNextAction($quality, $n);
+      if ($excludeWaitBilling && $nextAction === 'wait_billing') {
+        continue;
+      }
+      if ($onlyWaitBilling && $nextAction !== 'wait_billing') {
+        continue;
+      }
       $gateCodes = !empty($quality['codes']) ? implode(',', $quality['codes']) : '-';
       $priorityBase = !empty($quality['pass']) ? 3 : ($state === 'blocked' ? 2 : 1);
       $priority = $priorityBase * 100000 + min($ageMin, 99999);
@@ -5713,22 +5782,16 @@ final class MyShopPipelineCommands extends DrushCommands {
         'reasons' => $reasons,
         'remote' => $this->getRemoteLinkForReview($n),
       ];
+      if (count($rows) >= $limit * 4) {
+        // Guard against pathological queue sizes while we still sort by priority.
+        break;
+      }
     }
 
     usort($rows, static function (array $a, array $b): int {
       return $b['priority'] <=> $a['priority'];
     });
-    $rows = array_slice($rows, 0, $limit);
-
-    $this->io()->writeln('nid | site | state | next_action | gate_codes | age_min | title | reasons | remote');
-    foreach ($rows as $r) {
-      $line = $r['nid'] . ' | ' . $r['site'] . ' | ' . $r['state'] . ' | ' . $r['next_action'] . ' | ' . $r['gate_codes'] . ' | ' . $r['age_min']
-        . ' | ' . str_replace('|', '/', $r['title'])
-        . ' | ' . str_replace('|', '/', (string) $r['reasons'])
-        . ' | ' . $r['remote'];
-      $this->io()->writeln($line);
-    }
-    $this->io()->success('review-queue done. rows=' . count($rows) . ' site=' . $site);
+    return array_slice($rows, 0, $limit);
   }
 
   /**
