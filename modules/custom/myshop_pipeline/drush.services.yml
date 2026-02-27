@@ -1,0 +1,24 @@
+services:
+  myshop_pipeline.commands:
+    class: Drupal\myshop_pipeline\Commands\MyShopPipelineCommands
+    arguments: ['@entity_type.manager', '@logger.factory']
+    tags:
+      - { name: drush.command }
+
+  myshop_pipeline.repair_commands:
+    class: Drupal\myshop_pipeline\Commands\MyShopRepairCommands
+    arguments: ['@entity_type.manager', '@logger.factory']
+    tags:
+      - { name: drush.command }
+
+  myshop_pipeline.mail_import_commands:
+    class: Drupal\myshop_pipeline\Commands\MyShopMailImportCommands
+    arguments: ['@entity_type.manager', '@logger.factory']
+    tags:
+      - { name: drush.command }
+
+  myshop_pipeline.maintenance_commands:
+    class: Drupal\myshop_pipeline\Commands\MyShopMaintenanceCommands
+    arguments: []
+    tags:
+      - { name: drush.command }

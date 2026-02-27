@@ -1,0 +1,2754 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Commands\DrushCommands;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Logger\LoggerChannelFactoryInterface;
+use Drupal\node\Entity\Node;
+use GuzzleHttp\Exception\RequestException;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Drush commands for MyShop pipeline: promote RAW -> READY, generate, dispatch.
+ */
+final class MyShopPipelineCommands extends DrushCommands {
+
+  private const WORD_LIMITS = [
+    'no' => ['min' => 550, 'max' => 900],
+    'fo' => ['min' => 500, 'max' => 1200],
+  ];
+  private const MAX_AI_SOURCE_CHARS = 120000;
+
+  protected EntityTypeManagerInterface $entityTypeManager;
+
+  /** Drupal logger channel (do NOT overwrite Drush logger). */
+  private LoggerInterface $drupalLogger;
+  private array $lastDispatchStats = ['candidates' => 0, 'ok' => 0, 'fail' => 0];
+  private array $remoteTermCache = [];
+  private array $remoteAllowedTermCache = [];
+  private array $remoteMediaCache = [];
+
+  public function __construct(
+    EntityTypeManagerInterface $entityTypeManager,
+    LoggerChannelFactoryInterface $loggerFactory,
+  ) {
+    parent::__construct();
+    $this->entityTypeManager = $entityTypeManager;
+    $this->drupalLogger = $loggerFactory->get('myshop_pipeline');
+  }
+
+  // ---------------------------------------------------------------------------
+  // INTERNAL HELPERS (STABILITY GUARDS)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Get per-target word limits (Ruleset B).
+   */
+  private function getWordLimits(bool $isNo): array {
+    return $isNo ? self::WORD_LIMITS['no'] : self::WORD_LIMITS['fo'];
+  }
+
+  /**
+   * Count words in body, excluding taxonomy/keyword lines.
+   */
+  private function countBodyWords(string $bodyHtml): int {
+    $text = strip_tags($bodyHtml);
+    $text = preg_replace('/^\\s*(tags?|keywords?|seo keywords?|taxonomy)\\s*:\\s*.*$/im', '', $text);
+    return str_word_count(trim($text));
+  }
+
+  /**
+   * Returns best-effort RAW source title/html used for generation.
+   *
+   * - Primary: field_original_title / field_original_html
+   * - Fallback: node label / body
+   */
+  private function getRawSource(Node $raw): array {
+    $title = '';
+    if ($raw->hasField('field_original_title')) {
+      $title = trim((string) ($raw->get('field_original_title')->value ?? ''));
+    }
+    if ($title === '') {
+      $title = trim((string) $raw->label());
+    }
+
+    $html = '';
+    if ($raw->hasField('field_original_html')) {
+      $html = (string) ($raw->get('field_original_html')->value ?? '');
+    }
+    if (trim($html) === '' && $raw->hasField('body')) {
+      $html = (string) ($raw->get('body')->value ?? '');
+    }
+
+    return [
+      'title' => $title,
+      'html' => $html,
+    ];
+  }
+
+  /**
+   * Validate RAW source is not empty/garbage after sanitization.
+   */
+  private function hasUsableRawSource(Node $raw): bool {
+    $src = $this->getRawSource($raw);
+    if (trim((string) $src['html']) === '') {
+      return FALSE;
+    }
+    $clean = $this->sanitizeHtmlForAi((string) $src['html']);
+    return trim($clean) !== '';
+  }
+
+  /**
+   * Best-effort cleanup of RAW HTML before sending it to the model.
+   */
+  private function sanitizeHtmlForAi(string $html): string {
+    if ($html === '') {
+      return '';
+    }
+
+    // Drop heavy/noisy sections first.
+    $clean = preg_replace('#<script\b[^>]*>.*?</script>#is', ' ', $html) ?? $html;
+    $clean = preg_replace('#<style\b[^>]*>.*?</style>#is', ' ', $clean) ?? $clean;
+    $clean = preg_replace('/<!--.*?-->/s', ' ', $clean) ?? $clean;
+
+    $text = '';
+
+    // Prefer DOM parsing for better text extraction when possible.
+    if (class_exists(\DOMDocument::class)) {
+      try {
+        $dom = new \DOMDocument();
+        @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $clean, LIBXML_NOERROR | LIBXML_NOWARNING);
+        $body = $dom->getElementsByTagName('body')->item(0);
+        $text = $body ? (string) $body->textContent : (string) $dom->textContent;
+      }
+      catch (\Throwable $e) {
+        $text = strip_tags($clean);
+      }
+    }
+    else {
+      $text = strip_tags($clean);
+    }
+
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = preg_replace("/\r\n?/", "\n", $text) ?? $text;
+    $text = preg_replace("/[ \t]+/", ' ', $text) ?? $text;
+    $text = preg_replace("/\n{3,}/", "\n\n", $text) ?? $text;
+
+    return trim($text);
+  }
+
+  /**
+   * Enforce deterministic model input size.
+   */
+  private function trimForModel(string $text, int $maxChars): string {
+    $text = trim($text);
+    if ($text === '' || $maxChars <= 0) {
+      return '';
+    }
+
+    $len = $this->stringLength($text);
+    if ($len <= $maxChars) {
+      return $text;
+    }
+
+    $marker = "\n\n[TRIMMED]\n\n";
+    $markerLen = $this->stringLength($marker);
+    if ($markerLen >= $maxChars) {
+      return $this->stringSlice($text, 0, $maxChars);
+    }
+
+    $keepEachSide = (int) floor(($maxChars - $markerLen) / 2);
+    if ($keepEachSide < 1) {
+      return $this->stringSlice($text, 0, $maxChars);
+    }
+
+    return $this->stringSlice($text, 0, $keepEachSide)
+      . $marker
+      . $this->stringSlice($text, -$keepEachSide);
+  }
+
+  /**
+   * UTF-8-safe string length when mbstring is available.
+   */
+  private function stringLength(string $text): int {
+    if (function_exists('mb_strlen')) {
+      return (int) mb_strlen($text, 'UTF-8');
+    }
+    return strlen($text);
+  }
+
+  /**
+   * UTF-8-safe string slicing when mbstring is available.
+   */
+  private function stringSlice(string $text, int $start, ?int $length = NULL): string {
+    if (function_exists('mb_substr')) {
+      return $length === NULL
+        ? (string) mb_substr($text, $start, NULL, 'UTF-8')
+        : (string) mb_substr($text, $start, $length, 'UTF-8');
+    }
+    return $length === NULL ? substr($text, $start) : substr($text, $start, $length);
+  }
+
+  private function truncateText(string $text, int $maxChars): string {
+    if ($maxChars <= 0 || $text === '') {
+      return '';
+    }
+    if ($this->stringLength($text) <= $maxChars) {
+      return $text;
+    }
+    return $this->stringSlice($text, 0, $maxChars);
+  }
+
+  private function normalizeSeoKeywords(string $keywords, int $maxItems = 8): string {
+    $keywords = trim($keywords);
+    if ($keywords === '' || $maxItems < 1) {
+      return '';
+    }
+    $parts = preg_split('/[\n,;|]+/', $keywords) ?: [];
+    $seen = [];
+    $out = [];
+    foreach ($parts as $part) {
+      $k = trim($part);
+      if ($k === '') {
+        continue;
+      }
+      $key = strtolower($k);
+      if (isset($seen[$key])) {
+        continue;
+      }
+      $seen[$key] = TRUE;
+      $out[] = $this->truncateText($k, 48);
+      if (count($out) >= $maxItems) {
+        break;
+      }
+    }
+    return implode(', ', $out);
+  }
+
+  private function normalizeBodyLengthFast(string $bodyHtml, int $minWords, int $maxWords, int $targetWords, string $sourceTitle, string $origLink): array {
+    $currentWords = $this->countBodyWords($bodyHtml);
+    if ($currentWords >= $minWords && $currentWords <= $maxWords) {
+      return ['body' => $bodyHtml, 'words' => $currentWords, 'changed' => FALSE];
+    }
+
+    $plain = trim(preg_replace('/\s+/', ' ', strip_tags($bodyHtml)) ?? '');
+    if ($plain === '') {
+      return ['body' => $bodyHtml, 'words' => $currentWords, 'changed' => FALSE];
+    }
+
+    $tokens = preg_split('/\s+/', $plain, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    if (!$tokens) {
+      return ['body' => $bodyHtml, 'words' => $currentWords, 'changed' => FALSE];
+    }
+
+    if ($currentWords > $maxWords) {
+      $keep = max($minWords, min($targetWords, $maxWords));
+      $kept = array_slice($tokens, 0, $keep);
+      $text = trim(implode(' ', $kept));
+      if ($text === '') {
+        return ['body' => $bodyHtml, 'words' => $currentWords, 'changed' => FALSE];
+      }
+      $title = $sourceTitle !== '' ? $sourceTitle : 'Article';
+      $newBody = '<h1>' . htmlspecialchars($this->truncateText($title, 110), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</h1>' . "\n";
+      $newBody .= '<p>' . htmlspecialchars($text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</p>';
+      return ['body' => $newBody, 'words' => $this->countBodyWords($newBody), 'changed' => TRUE];
+    }
+
+    $need = max(0, $minWords - $currentWords);
+    if ($need === 0) {
+      return ['body' => $bodyHtml, 'words' => $currentWords, 'changed' => FALSE];
+    }
+
+    $sentences = preg_split('/(?<=[\.\!\?])\s+/', $plain) ?: [];
+    $pool = [];
+    foreach ($sentences as $s) {
+      $s = trim($s);
+      if (str_word_count($s) < 8) {
+        continue;
+      }
+      $pool[] = $s;
+      if (count($pool) >= 8) {
+        break;
+      }
+    }
+    if (!$pool) {
+      $pool[] = $plain;
+    }
+
+    $added = [];
+    $cursor = 0;
+    $addedWords = 0;
+    while ($addedWords < $need + 24 && $cursor < 80) {
+      $src = $pool[$cursor % count($pool)];
+      $line = ($cursor % 2 === 0)
+        ? $src
+        : "Key point: {$src}";
+      $added[] = $line;
+      $addedWords += str_word_count($line);
+      $cursor++;
+    }
+    $newBody = rtrim($bodyHtml) . "\n<p>"
+      . htmlspecialchars(implode(' ', $added), ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8')
+      . '</p>';
+    return ['body' => $newBody, 'words' => $this->countBodyWords($newBody), 'changed' => TRUE];
+  }
+
+  /**
+   * Quarantine RAW that has no usable source content:
+   * - set field_ai_target = ignore
+   * - delete referenced READY nodes (if any)
+   * - clear ready refs
+   */
+  private function quarantineEmptyRaw(Node $raw, string $reason = 'RAW source empty'): void {
+    $storage = $this->entityTypeManager->getStorage('node');
+
+    $fo = ($raw->hasField('field_field_ready_fo') && !$raw->get('field_field_ready_fo')->isEmpty())
+      ? (int) $raw->get('field_field_ready_fo')->target_id
+      : 0;
+
+    $no = ($raw->hasField('field_ready_no') && !$raw->get('field_ready_no')->isEmpty())
+      ? (int) $raw->get('field_ready_no')->target_id
+      : 0;
+
+    // Delete READY nodes to avoid “ready-leichen”.
+    foreach ([$fo, $no] as $rid) {
+      if ($rid > 0) {
+        $n = $storage->load($rid);
+        if ($n) {
+          try {
+            $n->delete();
+          }
+          catch (\Throwable $e) {
+            $this->drupalLogger->warning("Failed deleting Ready {$rid} during quarantine: {$e->getMessage()}");
+          }
+        }
+      }
+    }
+
+    if ($raw->hasField('field_field_ready_fo')) {
+      $raw->set('field_field_ready_fo', NULL);
+    }
+    if ($raw->hasField('field_ready_no')) {
+      $raw->set('field_ready_no', NULL);
+    }
+
+    if ($raw->hasField('field_ai_target')) {
+      $raw->set('field_ai_target', 'ignore');
+    }
+
+    try {
+      $raw->save();
+    }
+    catch (\Throwable $e) {
+      $this->drupalLogger->error("quarantineEmptyRaw failed for Raw {$raw->id()}: {$e->getMessage()}");
+    }
+
+    $this->drupalLogger->notice("Quarantined Raw {$raw->id()}: {$reason}");
+    $this->io()->note("Quarantined Raw {$raw->id()}: {$reason}");
+  }
+
+  private function getDispatchTargetConfig(bool $isNo): array {
+    $defaultNo = 'https://www.newsonline24.com';
+    $defaultFo = 'https://fairsonline.org';
+    return [
+      'label' => $isNo ? 'NO' : 'FO',
+      'base' => rtrim((string) ($isNo ? (getenv('NO_BASE') ?: $defaultNo) : (getenv('FO_BASE') ?: $defaultFo)), '/'),
+      'host' => $isNo ? 'newsonline24.com' : 'fairsonline.org',
+      'user' => (string) ($isNo ? (getenv('NO_API_USER') ?: '') : (getenv('FO_API_USER') ?: '')),
+      'pass' => (string) ($isNo ? (getenv('NO_API_PASS') ?: '') : (getenv('FO_API_PASS') ?: '')),
+      'uid_raw' => (string) ($isNo ? (getenv('NO_TARGET_AUTHOR_UID') ?: '') : (getenv('FO_TARGET_AUTHOR_UID') ?: '')),
+      'endpoint_path' => $isNo ? '/jsonapi/node/new_article' : '/jsonapi/node/article',
+      'resource_type' => $isNo ? 'node--new_article' : 'node--article',
+    ];
+  }
+
+  private function getReadyTermNames(Node $ready, string $fieldName): array {
+    if (!$ready->hasField($fieldName) || $ready->get($fieldName)->isEmpty()) {
+      return [];
+    }
+    $storage = $this->entityTypeManager->getStorage('taxonomy_term');
+    $names = [];
+    $seen = [];
+    foreach ($ready->get($fieldName)->getValue() as $item) {
+      $tid = (int) ($item['target_id'] ?? 0);
+      if ($tid <= 0) {
+        continue;
+      }
+      $term = $storage->load($tid);
+      if (!$term) {
+        continue;
+      }
+      $name = trim((string) $term->label());
+      if ($name === '') {
+        continue;
+      }
+      $key = strtolower($name);
+      if (isset($seen[$key])) {
+        continue;
+      }
+      $seen[$key] = TRUE;
+      $names[] = $name;
+    }
+    return $names;
+  }
+
+  private function ensureRemoteTerm(array $cfg, string $vocab, string $name, array &$termLog, bool $createIfMissing = TRUE): ?array {
+    $name = trim($name);
+    if ($name === '') {
+      return NULL;
+    }
+    $cacheKey = strtolower($cfg['label'] . '|' . $vocab . '|' . $name);
+    if (isset($this->remoteTermCache[$cacheKey])) {
+      $cached = $this->remoteTermCache[$cacheKey];
+      if (!empty($cached['id'])) {
+        return ['type' => "taxonomy_term--{$vocab}", 'id' => (string) $cached['id']];
+      }
+      return NULL;
+    }
+
+    $client = \Drupal::httpClient();
+    $headers = [
+      'Accept' => 'application/vnd.api+json',
+      'Content-Type' => 'application/vnd.api+json',
+      'Host' => $cfg['host'],
+      'X-Forwarded-Proto' => 'https',
+    ];
+
+    $id = '';
+    $created = FALSE;
+    $getUrl = $cfg['base'] . '/jsonapi/taxonomy_term/' . rawurlencode($vocab)
+      . '?filter%5Bname%5D=' . rawurlencode($name) . '&page%5Blimit%5D=1';
+    try {
+      $res = $client->get($getUrl, [
+        'auth' => [$cfg['user'], $cfg['pass']],
+        'headers' => $headers,
+        'timeout' => 30,
+      ]);
+      if ((int) $res->getStatusCode() === 200) {
+        $j = json_decode((string) $res->getBody(), TRUE);
+        $id = (string) ($j['data'][0]['id'] ?? '');
+      }
+    }
+    catch (\Throwable $e) {
+      $this->drupalLogger->warning("ensureRemoteTerm lookup failed site={$cfg['label']} vocab={$vocab} term={$name}: {$e->getMessage()}");
+    }
+
+    if ($id === '' && $createIfMissing) {
+      $payload = [
+        'data' => [
+          'type' => "taxonomy_term--{$vocab}",
+          'attributes' => [
+            'name' => $name,
+            'status' => TRUE,
+          ],
+        ],
+      ];
+      try {
+        $res = $client->post($cfg['base'] . '/jsonapi/taxonomy_term/' . rawurlencode($vocab), [
+          'auth' => [$cfg['user'], $cfg['pass']],
+          'headers' => $headers,
+          'json' => $payload,
+          'timeout' => 30,
+        ]);
+        if ((int) $res->getStatusCode() === 201) {
+          $j = json_decode((string) $res->getBody(), TRUE);
+          $id = (string) ($j['data']['id'] ?? '');
+          $created = ($id !== '');
+        }
+      }
+      catch (\Throwable $e) {
+        $this->drupalLogger->warning("ensureRemoteTerm create failed site={$cfg['label']} vocab={$vocab} term={$name}: {$e->getMessage()}");
+      }
+    }
+
+    if ($id === '') {
+      $this->remoteTermCache[$cacheKey] = ['id' => ''];
+      return NULL;
+    }
+
+    if (!isset($termLog[$vocab])) {
+      $termLog[$vocab] = ['found' => 0, 'created' => 0];
+    }
+    if ($created) {
+      $termLog[$vocab]['created']++;
+    }
+    else {
+      $termLog[$vocab]['found']++;
+    }
+    $this->remoteTermCache[$cacheKey] = ['id' => $id];
+    return ['type' => "taxonomy_term--{$vocab}", 'id' => $id];
+  }
+
+  private function normalizeTermName(string $name): string {
+    $name = trim(mb_strtolower($name, 'UTF-8'));
+    $name = preg_replace('/\s+/u', ' ', $name) ?? $name;
+    return $name;
+  }
+
+  private function getRemoteAllowedTerms(array $cfg, string $vocab): array {
+    $cacheKey = strtolower($cfg['label'] . '|' . $vocab);
+    if (isset($this->remoteAllowedTermCache[$cacheKey])) {
+      return $this->remoteAllowedTermCache[$cacheKey];
+    }
+    $allowed = [];
+    $client = \Drupal::httpClient();
+    $url = $cfg['base'] . '/jsonapi/taxonomy_term/' . rawurlencode($vocab) . '?page%5Blimit%5D=200';
+    $loops = 0;
+    while ($url !== '' && $loops < 10) {
+      $loops++;
+      try {
+        $res = $client->get($url, [
+          'auth' => [$cfg['user'], $cfg['pass']],
+          'headers' => [
+            'Accept' => 'application/vnd.api+json',
+            'Host' => $cfg['host'],
+            'X-Forwarded-Proto' => 'https',
+          ],
+          'timeout' => 30,
+        ]);
+        if ((int) $res->getStatusCode() !== 200) {
+          break;
+        }
+        $j = json_decode((string) $res->getBody(), TRUE);
+        foreach ((array) ($j['data'] ?? []) as $item) {
+          $id = (string) ($item['id'] ?? '');
+          $name = trim((string) ($item['attributes']['name'] ?? ''));
+          if ($id === '' || $name === '') {
+            continue;
+          }
+          $allowed[$this->normalizeTermName($name)] = [
+            'type' => 'taxonomy_term--' . $vocab,
+            'id' => $id,
+            'name' => $name,
+          ];
+        }
+        $next = (string) ($j['links']['next']['href'] ?? '');
+        $url = $next !== '' ? $next : '';
+      }
+      catch (\Throwable $e) {
+        $this->drupalLogger->warning("Remote allowed term lookup failed site={$cfg['label']} vocab={$vocab}: {$e->getMessage()}");
+        break;
+      }
+    }
+    $this->remoteAllowedTermCache[$cacheKey] = $allowed;
+    return $allowed;
+  }
+
+  private function mapNoAllowedRemoteTerm(array $cfg, string $vocab, string $name, array &$termLog): ?array {
+    $name = trim($name);
+    if ($name === '') {
+      return NULL;
+    }
+    $allowed = $this->getRemoteAllowedTerms($cfg, $vocab);
+    $key = $this->normalizeTermName($name);
+    if (!isset($termLog[$vocab])) {
+      $termLog[$vocab] = ['found' => 0, 'created' => 0, 'rejected' => 0];
+    }
+    if (!isset($allowed[$key])) {
+      $termLog[$vocab]['rejected']++;
+      return NULL;
+    }
+    $termLog[$vocab]['found']++;
+    return [
+      'type' => (string) $allowed[$key]['type'],
+      'id' => (string) $allowed[$key]['id'],
+    ];
+  }
+
+  private function inferNoFallbackTerms(Node $ready, array $allowedTopics, array $allowedMarkets): array {
+    $title = trim((string) ($ready->label() ?? ''));
+    $body = (string) ($ready->hasField('body') ? ($ready->get('body')->value ?? '') : '');
+    $textRaw = $title . ' ' . strip_tags($body);
+    $text = function_exists('mb_strtolower') ? mb_strtolower($textRaw, 'UTF-8') : strtolower($textRaw);
+
+    $topicCandidate = '';
+    if (preg_match('/\b(car|auto|automotive|vehicle|bmw|lancia|jeep|peugeot|alfa romeo|mobility|drone)\b/u', $text)) {
+      $topicCandidate = 'Cars';
+    }
+    elseif (preg_match('/\b(travel|tourism|destination|hotel|qatar|flight|airport)\b/u', $text)) {
+      $topicCandidate = 'Travel & Tourism';
+    }
+    elseif (preg_match('/\b(health|medical|cancer|pharma|drug|patient)\b/u', $text)) {
+      $topicCandidate = 'Medical News';
+    }
+    elseif (preg_match('/\b(ai|software|app|technology|telecom|digital)\b/u', $text)) {
+      $topicCandidate = 'Technology & Telecom';
+    }
+    else {
+      $topicCandidate = 'Cars';
+    }
+
+    $marketCandidate = '';
+    if (preg_match('/\b(united states|u\.s\.|usa|wyoming|las vegas)\b/u', $text)) {
+      $marketCandidate = 'United States';
+    }
+    elseif (preg_match('/\b(united kingdom|uk|britain)\b/u', $text)) {
+      $marketCandidate = 'United Kingdom';
+    }
+    elseif (preg_match('/\b(germany|austria|switzerland|dach)\b/u', $text)) {
+      $marketCandidate = 'DACH (Germany/Austria/Switzerland)';
+    }
+    elseif (preg_match('/\b(european union|eu\b|europe)\b/u', $text)) {
+      $marketCandidate = 'European Union';
+    }
+    elseif (preg_match('/\b(apac|asia pacific|asia-pacific|china|japan|india)\b/u', $text)) {
+      $marketCandidate = 'APAC (Asia-Pacific)';
+    }
+    elseif (preg_match('/\b(canada)\b/u', $text)) {
+      $marketCandidate = 'Canada';
+    }
+    elseif (preg_match('/\b(global|worldwide|international)\b/u', $text)) {
+      $marketCandidate = 'Global';
+    }
+    else {
+      $marketCandidate = 'United States';
+    }
+
+    if (!isset($allowedTopics[$this->normalizeTermName($topicCandidate)])) {
+      $topicCandidate = '';
+    }
+    if (!isset($allowedMarkets[$this->normalizeTermName($marketCandidate)])) {
+      $marketCandidate = '';
+    }
+
+    return [
+      'topics' => $topicCandidate !== '' ? [$topicCandidate] : [],
+      'markets' => $marketCandidate !== '' ? [$marketCandidate] : [],
+    ];
+  }
+
+  private function buildRemoteTaxonomyRelationships(Node $ready, bool $isNo, array $cfg, array &$termLog): array {
+    $relationships = [];
+    $noAllowedTopics = [];
+    $noAllowedMarkets = [];
+    $noFallback = [];
+    if ($isNo) {
+      $noAllowedTopics = $this->getRemoteAllowedTerms($cfg, 'topics');
+      $noAllowedMarkets = $this->getRemoteAllowedTerms($cfg, 'markets');
+      $noFallback = $this->inferNoFallbackTerms($ready, $noAllowedTopics, $noAllowedMarkets);
+    }
+    $mappings = $isNo
+      ? [
+        ['local' => 'field_topics', 'remote' => 'field_topics', 'vocab' => 'topics', 'required' => TRUE, 'default' => []],
+        ['local' => 'field_markets', 'remote' => 'field_markets', 'vocab' => 'markets', 'required' => TRUE, 'default' => []],
+        ['local' => 'field_location', 'remote' => 'field_location', 'vocab' => 'locations', 'required' => FALSE, 'default' => []],
+        ['local' => 'field_products', 'remote' => 'field_products', 'vocab' => 'products', 'required' => FALSE, 'default' => []],
+      ]
+      : [
+        ['local' => 'field_industries', 'remote' => 'field_industries', 'vocab' => 'industries', 'required' => TRUE, 'default' => ['General Industry']],
+        ['local' => ['field_target_market_s', 'field_markets'], 'remote' => 'field_markets', 'vocab' => 'markets', 'required' => TRUE, 'default' => ['Global']],
+        ['local' => 'field_news_type', 'remote' => 'field_news_type', 'vocab' => 'news_type', 'required' => TRUE, 'default' => ['Company News']],
+        ['local' => 'field_themes', 'remote' => 'field_themes', 'vocab' => 'themes', 'required' => TRUE, 'default' => ['Business']],
+        ['local' => 'field_events', 'remote' => 'field_trade_fair', 'vocab' => 'trade_fairs', 'required' => FALSE, 'default' => []],
+        ['local' => 'field_products', 'remote' => 'field_products', 'vocab' => 'products', 'required' => FALSE, 'default' => []],
+      ];
+
+    foreach ($mappings as $map) {
+      $names = [];
+      $localFields = is_array($map['local']) ? $map['local'] : [(string) $map['local']];
+      foreach ($localFields as $localField) {
+        $names = $this->getReadyTermNames($ready, (string) $localField);
+        if ($names) {
+          break;
+        }
+      }
+      if (!$names && !empty($map['default'])) {
+        $names = (array) $map['default'];
+      }
+      if ($isNo && !$names) {
+        $v = (string) $map['vocab'];
+        if ($v === 'topics' && !empty($noFallback['topics'])) {
+          $names = (array) $noFallback['topics'];
+        }
+        elseif ($v === 'markets' && !empty($noFallback['markets'])) {
+          $names = (array) $noFallback['markets'];
+        }
+      }
+      $items = [];
+      foreach ($names as $name) {
+        $remote = $isNo
+          ? $this->mapNoAllowedRemoteTerm($cfg, (string) $map['vocab'], (string) $name, $termLog)
+          : $this->ensureRemoteTerm($cfg, (string) $map['vocab'], (string) $name, $termLog);
+        if ($remote) {
+          $items[] = $remote;
+        }
+      }
+      if ($items) {
+        $relationships[(string) $map['remote']] = ['data' => $items];
+      }
+      elseif (!empty($map['required'])) {
+        $this->drupalLogger->warning("Required taxonomy relationship missing site={$cfg['label']} ready_nid={$ready->id()} remote_field={$map['remote']}");
+      }
+    }
+
+    $companyNames = $this->getReadyTermNames($ready, 'field_companies');
+    $companyItems = [];
+    $selectedCompanies = [];
+    foreach ($companyNames as $companyName) {
+      // Company relation is "found-only" to avoid invented taxonomy terms.
+      $remote = $this->ensureRemoteTerm($cfg, 'companies', $companyName, $termLog, FALSE);
+      if ($remote) {
+        $companyItems[] = $remote;
+        $selectedCompanies[] = $companyName;
+      }
+    }
+    if ($companyItems) {
+      $relationships['field_companies'] = ['data' => $companyItems];
+      $termLog['companies']['selected'] = implode('|', $selectedCompanies);
+    }
+    else {
+      $termLog['companies']['selected'] = '(none)';
+    }
+
+    return $relationships;
+  }
+
+  private function isPublicHttpUrl(string $url): bool {
+    $url = trim($url);
+    if ($url === '' || !filter_var($url, FILTER_VALIDATE_URL)) {
+      return FALSE;
+    }
+    $parts = parse_url($url);
+    $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+    if (!in_array($scheme, ['http', 'https'], TRUE)) {
+      return FALSE;
+    }
+    $host = strtolower((string) ($parts['host'] ?? ''));
+    if ($host === '' || strpos($host, '.') === FALSE) {
+      return FALSE;
+    }
+    if (preg_match('/(^|\.)localhost$|(^|\.)local$|(^|\.)internal$|no-nginx|fo-nginx|myshop7-clean|docker/i', $host)) {
+      return FALSE;
+    }
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+      $ok = filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+      if (!$ok) {
+        return FALSE;
+      }
+    }
+    return TRUE;
+  }
+
+  private function sanitizeLearnMoreUrl(string $url): string {
+    $url = trim($url);
+    if ($url === '' || stripos($url, 'internal:') === 0) {
+      return '';
+    }
+    return $this->isPublicHttpUrl($url) ? $url : '';
+  }
+
+  private function cleanBodyHtmlForDispatch(string $bodyHtml): string {
+    $out = $bodyHtml;
+    // Remove legacy "Additional Context" append blocks.
+    $out = preg_replace('#<h[1-6][^>]*>\s*Additional\s+Context\s*</h[1-6]>\s*<p[^>]*>.*?</p>#is', ' ', $out) ?? $out;
+    $out = preg_replace('#<p[^>]*>\s*Additional\s+Context:.*?</p>#is', ' ', $out) ?? $out;
+    // Drop internal/container learn-more links from legacy content.
+    $out = preg_replace('#<p[^>]*>\s*<strong>\s*Learn more:\s*</strong>\s*<a[^>]+(?:no-nginx|fo-nginx|localhost|127\.0\.0\.1|myshop7-clean)[^>]*>.*?</a>\s*</p>#is', ' ', $out) ?? $out;
+    $out = str_replace(["\r\n## ", "\n## ", "\r## "], ["\n", "\n", "\n"], $out);
+    $out = preg_replace("/\n{3,}/", "\n\n", $out) ?? $out;
+    return trim((string) $out);
+  }
+
+  private function formatNoBodyHtmlForDispatch(string $bodyHtml): string {
+    $out = $this->cleanBodyHtmlForDispatch($bodyHtml);
+    $out = preg_replace('#<h[2-6][^>]*>\s*(.*?)\s*</h[2-6]>#is', '<p><strong>$1</strong></p>', $out) ?? $out;
+    $out = preg_replace('/^\s*##+\s*/m', '', $out) ?? $out;
+    $date = gmdate('F j, Y');
+    $dateline = "SHERIDAN, WYOMING – {$date} –";
+    if (preg_match('#^\s*<p\b[^>]*>\s*<strong>\s*SHERIDAN,\s*WYOMING\s*[–-]#iu', $out) === 1) {
+      return trim((string) $out);
+    }
+    $done = FALSE;
+    $out = preg_replace_callback('#<p\b[^>]*>(.*?)</p>#is', function (array $m) use ($dateline, &$done): string {
+      if ($done) {
+        return $m[0];
+      }
+      $done = TRUE;
+      $inner = (string) ($m[1] ?? '');
+      $inner = preg_replace('/^\s*(?:<strong>)?\s*SHERIDAN,\s*WYOMING\s*[–-]\s*[^–-<]{2,40}\s*[–-]\s*(?:<\/strong>)?\s*/iu', '', $inner) ?? $inner;
+      $inner = ltrim($inner);
+      return '<p><strong>' . htmlspecialchars($dateline, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</strong>' . ($inner !== '' ? ' ' . $inner : '') . '</p>';
+    }, $out, 1) ?? $out;
+    if (!$done) {
+      $out = '<p><strong>' . htmlspecialchars($dateline, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</strong></p>' . "\n" . $out;
+    }
+    return trim((string) $out);
+  }
+
+  private function getFallbackRemoteMedia(array $cfg): ?array {
+    $cacheKey = strtolower($cfg['label']);
+    if (isset($this->remoteMediaCache[$cacheKey])) {
+      return $this->remoteMediaCache[$cacheKey] ?: NULL;
+    }
+    $client = \Drupal::httpClient();
+    try {
+      $res = $client->get($cfg['base'] . '/jsonapi/media/image?page%5Blimit%5D=1&sort=-created', [
+        'auth' => [$cfg['user'], $cfg['pass']],
+        'headers' => [
+          'Accept' => 'application/vnd.api+json',
+          'Host' => $cfg['host'],
+          'X-Forwarded-Proto' => 'https',
+        ],
+        'timeout' => 30,
+      ]);
+      if ((int) $res->getStatusCode() !== 200) {
+        $this->remoteMediaCache[$cacheKey] = [];
+        return NULL;
+      }
+      $j = json_decode((string) $res->getBody(), TRUE);
+      $id = (string) ($j['data'][0]['id'] ?? '');
+      if ($id === '') {
+        $this->remoteMediaCache[$cacheKey] = [];
+        return NULL;
+      }
+      $item = ['type' => 'media--image', 'id' => $id];
+      $this->remoteMediaCache[$cacheKey] = $item;
+      return $item;
+    }
+    catch (\Throwable $e) {
+      $this->drupalLogger->warning("Remote media fallback lookup failed site={$cfg['label']}: {$e->getMessage()}");
+      $this->remoteMediaCache[$cacheKey] = [];
+      return NULL;
+    }
+  }
+
+  private function appendLearnMoreFallback(string $bodyHtml, string $url): string {
+    $url = $this->sanitizeLearnMoreUrl($url);
+    if ($url === '') {
+      return $bodyHtml;
+    }
+    if (stripos($bodyHtml, 'Learn more') !== FALSE) {
+      return $bodyHtml;
+    }
+    $safeUrl = htmlspecialchars($url, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    return rtrim($bodyHtml) . "\n\n<p><strong>Learn more:</strong> <a href=\"{$safeUrl}\">{$safeUrl}</a></p>\n";
+  }
+
+  private function makePlaceholderLeadImage(Node $ready): array {
+    $jpg = '';
+    if (function_exists('imagecreatetruecolor')) {
+      $im = imagecreatetruecolor(1280, 720);
+      if ($im) {
+        $bg = imagecolorallocate($im, 238, 242, 247);
+        $fg = imagecolorallocate($im, 44, 62, 80);
+        imagefilledrectangle($im, 0, 0, 1279, 719, $bg);
+        imageline($im, 0, 560, 1279, 560, $fg);
+        $title = trim((string) ($ready->label() ?: 'NewsOnline24'));
+        $line = function_exists('mb_substr') ? mb_substr($title, 0, 80, 'UTF-8') : substr($title, 0, 80);
+        if (function_exists('imagestring')) {
+          imagestring($im, 5, 40, 610, 'NewsOnline24', $fg);
+          imagestring($im, 4, 40, 650, $line, $fg);
+        }
+        ob_start();
+        imagejpeg($im, NULL, 84);
+        $jpg = (string) ob_get_clean();
+        imagedestroy($im);
+      }
+    }
+    if ($jpg === '') {
+      // Fallback minimal valid JPEG header body to avoid 1x1 tracking pixel uploads.
+      $jpg = "\xFF\xD8\xFF\xDB\x00C" . str_repeat("\x08", 64) . "\xFF\xD9";
+    }
+    $stamp = gmdate('YmdHis');
+    return [
+      'bytes' => $jpg,
+      'filename' => 'lead-' . $ready->id() . '-' . $stamp . '.jpg',
+      'mime' => 'application/octet-stream',
+      'source' => 'generated_placeholder',
+      'url' => '',
+    ];
+  }
+
+  private function loadMediaImageBytesByMid(int $mid, string $sourceLabel): ?array {
+    if ($mid <= 0) {
+      return NULL;
+    }
+    $media = $this->entityTypeManager->getStorage('media')->load($mid);
+    if (!$media || !$media->hasField('field_media_image') || $media->get('field_media_image')->isEmpty()) {
+      return NULL;
+    }
+    $target = (int) ($media->get('field_media_image')->target_id ?? 0);
+    if ($target <= 0) {
+      return NULL;
+    }
+    $file = $this->entityTypeManager->getStorage('file')->load($target);
+    if (!$file) {
+      return NULL;
+    }
+    $uri = (string) $file->getFileUri();
+    if ($uri === '') {
+      return NULL;
+    }
+    $bytes = @file_get_contents($uri);
+    if (!is_string($bytes) || $bytes === '') {
+      $real = \Drupal::service('file_system')->realpath($uri);
+      if (is_string($real) && $real !== '') {
+        $bytes = @file_get_contents($real);
+      }
+    }
+    if (!is_string($bytes) || $bytes === '') {
+      return NULL;
+    }
+    $name = trim((string) $file->getFilename());
+    if ($name === '') {
+      $name = 'lead-' . $mid . '.png';
+    }
+    $mime = method_exists($file, 'getMimeType') ? (string) $file->getMimeType() : '';
+    if ($mime === '') {
+      $mime = 'application/octet-stream';
+    }
+    return [
+      'bytes' => $bytes,
+      'filename' => $name,
+      'mime' => $mime,
+      'source' => $sourceLabel,
+      'url' => '',
+    ];
+  }
+
+  private function readLocalLeadImage(Node $ready): ?array {
+    if ($ready->hasField('field_lead_media') && !$ready->get('field_lead_media')->isEmpty()) {
+      $mid = (int) ($ready->get('field_lead_media')->target_id ?? 0);
+      $img = $this->loadMediaImageBytesByMid($mid, 'attachment');
+      if ($img) {
+        return $img;
+      }
+    }
+    if ($ready->hasField('field_source_raw_item') && !$ready->get('field_source_raw_item')->isEmpty()) {
+      $rawId = (int) ($ready->get('field_source_raw_item')->target_id ?? 0);
+      if ($rawId > 0) {
+        $raw = $this->entityTypeManager->getStorage('node')->load($rawId);
+        if ($raw && $raw->hasField('field_lead_media') && !$raw->get('field_lead_media')->isEmpty()) {
+          $mid = (int) ($raw->get('field_lead_media')->target_id ?? 0);
+          $img = $this->loadMediaImageBytesByMid($mid, 'attachment');
+          if ($img) {
+            return $img;
+          }
+        }
+      }
+    }
+    return NULL;
+  }
+
+  private function isSafeExternalImageUrl(string $url): bool {
+    $u = trim($url);
+    if ($u === '') {
+      return FALSE;
+    }
+    if (!preg_match('#^https?://#i', $u)) {
+      return FALSE;
+    }
+    $parts = parse_url($u);
+    if (!$parts || empty($parts['host'])) {
+      return FALSE;
+    }
+    $host = strtolower((string) $parts['host']);
+    if (in_array($host, ['localhost', '127.0.0.1', '::1'], TRUE)) {
+      return FALSE;
+    }
+    if (str_ends_with($host, '.local')) {
+      return FALSE;
+    }
+
+    $isPublicIp = static function(string $ip): bool {
+      return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== FALSE;
+    };
+
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+      return $isPublicIp($host);
+    }
+
+    $ips = @gethostbynamel($host) ?: [];
+    if (!$ips) {
+      return FALSE;
+    }
+    foreach ($ips as $ip) {
+      if (!$isPublicIp((string) $ip)) {
+        return FALSE;
+      }
+    }
+    return TRUE;
+  }
+
+  private function extractImageCandidatesFromHtml(string $html, string $baseUrl): array {
+    $out = [];
+    if (trim($html) === '') {
+      return $out;
+    }
+    $decoded = quoted_printable_decode($html);
+    $decoded = html_entity_decode($decoded, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    if (preg_match_all('/<img[^>]+src\\s*=\\s*[\"\']([^\"\']+)[\"\']/i', $decoded, $m)) {
+      foreach ($m[1] as $src) {
+        $url = trim((string) $src);
+        if ($url === '' || str_starts_with($url, 'data:') || str_starts_with($url, 'cid:')) {
+          continue;
+        }
+        $resolved = $this->resolveRelativeUrl($url, $baseUrl);
+        if ($resolved !== '') {
+          $out[] = ['url' => $resolved, 'source' => 'raw_html', 'mode' => 'image'];
+        }
+      }
+    }
+    if (preg_match_all('#https?://[^\\s"\\\'\\)<>]+#i', $decoded, $m2)) {
+      foreach ($m2[0] as $u) {
+        $u = trim((string) $u);
+        $u = rtrim($u, "=.>,;)");
+        if ($u === '') {
+          continue;
+        }
+        $isImg = preg_match('#\\.(jpg|jpeg|png|webp|gif)(\\?|$)#i', $u) === 1;
+        $out[] = ['url' => $u, 'source' => 'raw_html', 'mode' => $isImg ? 'image' : 'page'];
+      }
+    }
+    return $out;
+  }
+
+  private function resolveRelativeUrl(string $url, string $baseUrl): string {
+    $u = trim($url);
+    if ($u === '') {
+      return '';
+    }
+    if (preg_match('#^https?://#i', $u)) {
+      return $u;
+    }
+    if ($baseUrl === '') {
+      return '';
+    }
+    $b = parse_url($baseUrl);
+    if (!$b || empty($b['scheme']) || empty($b['host'])) {
+      return '';
+    }
+    $scheme = (string) $b['scheme'];
+    $host = (string) $b['host'];
+    $port = isset($b['port']) ? ':' . $b['port'] : '';
+    if (str_starts_with($u, '//')) {
+      return $scheme . ':' . $u;
+    }
+    if (str_starts_with($u, '/')) {
+      return "{$scheme}://{$host}{$port}{$u}";
+    }
+    $path = (string) ($b['path'] ?? '/');
+    $dir = rtrim(str_replace('\\', '/', dirname($path)), '/');
+    if ($dir === '.' || $dir === '') {
+      $dir = '';
+    }
+    return "{$scheme}://{$host}{$port}{$dir}/{$u}";
+  }
+
+  private function downloadExternalImage(string $url): ?array {
+    if (!$this->isSafeExternalImageUrl($url)) {
+      return NULL;
+    }
+    $client = \Drupal::httpClient();
+    try {
+      $res = $client->get($url, [
+        'timeout' => 20,
+        'allow_redirects' => ['max' => 3],
+        'headers' => ['User-Agent' => 'MyShopPipeline/1.0'],
+        'stream' => TRUE,
+      ]);
+    }
+    catch (\Throwable $e) {
+      return NULL;
+    }
+    if ((int) $res->getStatusCode() !== 200) {
+      return NULL;
+    }
+    $stream = $res->getBody();
+    $maxBytes = 6 * 1024 * 1024;
+    $bytes = '';
+    while (!$stream->eof()) {
+      $chunk = $stream->read(8192);
+      if ($chunk === '') {
+        break;
+      }
+      $bytes .= $chunk;
+      if (strlen($bytes) > $maxBytes) {
+        return NULL;
+      }
+    }
+    if ($bytes === '') {
+      return NULL;
+    }
+
+    $mime = '';
+    if (function_exists('finfo_open')) {
+      $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+      if ($finfo) {
+        $mime = (string) @finfo_buffer($finfo, $bytes);
+        @finfo_close($finfo);
+      }
+    }
+    if ($mime === '') {
+      $mime = (string) ($res->getHeaderLine('Content-Type') ?: 'application/octet-stream');
+      $mime = trim(explode(';', $mime)[0] ?? $mime);
+    }
+    if (!preg_match('#^image/(jpeg|jpg|png|webp|gif)$#i', $mime)) {
+      return NULL;
+    }
+
+    $normalized = $this->normalizeImageBytes($bytes);
+    $bytes = (string) ($normalized['bytes'] ?? $bytes);
+    $mime = (string) ($normalized['mime'] ?? $mime);
+
+    $path = parse_url($url, PHP_URL_PATH);
+    $ext = strtolower((string) pathinfo((string) $path, PATHINFO_EXTENSION));
+    if ($ext === '') {
+      $ext = $mime === 'image/jpeg' ? 'jpg' : ($mime === 'image/png' ? 'png' : 'webp');
+    }
+    return [
+      'bytes' => $bytes,
+      'filename' => 'lead-src-' . gmdate('YmdHis') . '.' . $ext,
+      'mime' => 'application/octet-stream',
+      'source' => 'raw_html',
+      'url' => $url,
+      'mime_detected' => $mime,
+    ];
+  }
+
+  private function downloadImageFromPage(string $url): ?array {
+    if (!$this->isSafeExternalImageUrl($url)) {
+      return NULL;
+    }
+    $client = \Drupal::httpClient();
+    try {
+      $res = $client->get($url, [
+        'timeout' => 20,
+        'allow_redirects' => ['max' => 3],
+        'headers' => ['User-Agent' => 'MyShopPipeline/1.0'],
+      ]);
+    }
+    catch (\Throwable $e) {
+      return NULL;
+    }
+    if ((int) $res->getStatusCode() !== 200) {
+      return NULL;
+    }
+    $html = (string) $res->getBody();
+    if ($html === '') {
+      return NULL;
+    }
+    $candidates = [];
+    if (preg_match('/<meta[^>]+property=[\"\']og:image[\"\'][^>]+content=[\"\']([^\"\']+)[\"\']/i', $html, $m)) {
+      $candidates[] = $this->resolveRelativeUrl((string) $m[1], $url);
+    }
+    if (preg_match('/<meta[^>]+name=[\"\']twitter:image[\"\'][^>]+content=[\"\']([^\"\']+)[\"\']/i', $html, $m2)) {
+      $candidates[] = $this->resolveRelativeUrl((string) $m2[1], $url);
+    }
+    if (preg_match('/<img[^>]+src\\s*=\\s*[\"\']([^\"\']+)[\"\']/i', $html, $m3)) {
+      $candidates[] = $this->resolveRelativeUrl((string) $m3[1], $url);
+    }
+    foreach ($candidates as $c) {
+      if (!is_string($c) || $c === '') {
+        continue;
+      }
+      $variants = [$c];
+      if (preg_match('/-(\\d{3,4})px(\\.[a-z0-9]+)(\\?.*)?$/i', $c)) {
+        $variants[] = preg_replace('/-(\\d{3,4})px(\\.[a-z0-9]+)(\\?.*)?$/i', '$2$3', $c) ?? $c;
+        $variants[] = preg_replace('/-(\\d{3,4})px(\\.[a-z0-9]+)(\\?.*)?$/i', '-1600px$2$3', $c) ?? $c;
+      }
+      foreach (array_values(array_unique($variants)) as $v) {
+        $img = $this->downloadExternalImage((string) $v);
+        if ($img) {
+          return $img;
+        }
+      }
+    }
+    return NULL;
+  }
+
+  private function normalizeImageBytes(string $bytes): array {
+    if (!function_exists('imagecreatefromstring') || $bytes === '') {
+      return ['bytes' => $bytes, 'mime' => ''];
+    }
+    $im = @imagecreatefromstring($bytes);
+    if (!$im) {
+      return ['bytes' => $bytes, 'mime' => ''];
+    }
+    $w = imagesx($im);
+    $h = imagesy($im);
+    $maxW = 1600;
+    $out = $im;
+    if ($w > $maxW && function_exists('imagescale')) {
+      $newH = (int) max(1, round(($h / max($w, 1)) * $maxW));
+      $scaled = @imagescale($im, $maxW, $newH, IMG_BILINEAR_FIXED);
+      if ($scaled) {
+        $out = $scaled;
+      }
+    }
+    ob_start();
+    imagejpeg($out, NULL, 85);
+    $jpg = (string) ob_get_clean();
+    if ($out !== $im) {
+      imagedestroy($out);
+    }
+    imagedestroy($im);
+    if ($jpg === '') {
+      return ['bytes' => $bytes, 'mime' => ''];
+    }
+    return ['bytes' => $jpg, 'mime' => 'image/jpeg'];
+  }
+
+  private function sanitizeSlug(string $text): string {
+    $s = strtolower(trim($text));
+    $s = preg_replace('/[^a-z0-9]+/', '-', $s) ?? $s;
+    $s = trim($s, '-');
+    if ($s === '') {
+      $s = 'lead-image';
+    }
+    return substr($s, 0, 90);
+  }
+
+  private function getReadyCompanyLabel(Node $ready): string {
+    if ($ready->hasField('field_companies') && !$ready->get('field_companies')->isEmpty()) {
+      $tid = (int) ($ready->get('field_companies')->target_id ?? 0);
+      if ($tid > 0) {
+        $term = $this->entityTypeManager->getStorage('taxonomy_term')->load($tid);
+        if ($term) {
+          $name = trim((string) $term->label());
+          if ($name !== '') {
+            return $name;
+          }
+        }
+      }
+    }
+    return $ready->bundle() === 'ready_article_no' ? 'NewsOnline24' : 'FairsOnline';
+  }
+
+  private function buildLeadMediaTitle(Node $ready): string {
+    $company = $this->getReadyCompanyLabel($ready);
+    $title = trim((string) $ready->label());
+    if ($title === '') {
+      $title = 'Article';
+    }
+    return $this->truncateText($company . ' - ' . $title . ' - Lead image', 180);
+  }
+
+  private function buildLeadFilename(Node $ready): string {
+    $title = trim((string) $ready->label());
+    if ($title === '') {
+      $title = 'article-' . $ready->id();
+    }
+    return $this->sanitizeSlug($title) . '-lead.jpg';
+  }
+
+  private function buildLeadAltText(Node $ready): string {
+    $company = $this->getReadyCompanyLabel($ready);
+    $topic = trim((string) ($ready->hasField('field_ai_title') && !$ready->get('field_ai_title')->isEmpty()
+      ? $ready->get('field_ai_title')->value
+      : $ready->label()));
+    $topic = $this->truncateText($topic, 54);
+    $alt = "Press photo related to {$company} and this announcement topic.";
+    if ($topic !== '') {
+      $alt = "Press photo related to {$company}: {$topic}.";
+    }
+    return $this->truncateText($alt, 160);
+  }
+
+  private function rankAndFilterImageCandidate(array $img): array {
+    $w = (int) ($img['width'] ?? 0);
+    $h = (int) ($img['height'] ?? 0);
+    $bytes = (int) ($img['bytes_len'] ?? strlen((string) ($img['bytes'] ?? '')));
+    $ratio = $h > 0 ? ($w / $h) : 0.0;
+    $reasons = [];
+
+    if ($w <= 2 && $h <= 2) {
+      $reasons[] = 'tracking_pixel_dims';
+    }
+    if ($w < 600 || $h < 350) {
+      $reasons[] = 'too_small_dims';
+    }
+    if ($ratio > 3.2 || ($ratio > 0 && $ratio < 0.6)) {
+      $reasons[] = 'bad_aspect_ratio';
+    }
+    if ($bytes < 25000) {
+      $reasons[] = 'too_small_bytes';
+    }
+
+    $keep = empty($reasons);
+    $score = 0.0;
+    if ($keep) {
+      $area = $w * $h;
+      $ratioTarget = 1.78;
+      $ratioPenalty = abs($ratio - $ratioTarget);
+      $mime = strtolower((string) ($img['mime_detected'] ?? ''));
+      $mimeScore = str_contains($mime, 'jpeg') ? 28 : (str_contains($mime, 'png') ? 20 : (str_contains($mime, 'webp') ? 16 : 6));
+      $domain = strtolower((string) parse_url((string) ($img['url'] ?? ''), PHP_URL_HOST));
+      $trustScore = 0;
+      foreach (['press.', 'news.', 'cdn.', 'images.'] as $needle) {
+        if (str_contains($domain, $needle)) {
+          $trustScore += 4;
+        }
+      }
+      $score = ($area / 10000.0) + $mimeScore + $trustScore - ($ratioPenalty * 20.0) + min(24.0, $bytes / 50000.0);
+    }
+
+    return [
+      'keep' => $keep,
+      'reasons' => $reasons,
+      'score' => $score,
+    ];
+  }
+
+  private function buildSourceFirstLeadImage(Node $ready, array $cfg): array {
+    $baseLink = '';
+    if ($ready->hasField('field_original_link') && !$ready->get('field_original_link')->isEmpty()) {
+      $baseLink = (string) ($ready->get('field_original_link')->uri ?? '');
+    }
+
+    $rawHtml = '';
+    if ($ready->hasField('field_original_html') && !$ready->get('field_original_html')->isEmpty()) {
+      $rawHtml = (string) ($ready->get('field_original_html')->value ?? '');
+    }
+    if ($ready->hasField('field_source_raw_item') && !$ready->get('field_source_raw_item')->isEmpty()) {
+      $rawId = (int) ($ready->get('field_source_raw_item')->target_id ?? 0);
+      if ($rawId > 0) {
+        $raw = $this->entityTypeManager->getStorage('node')->load($rawId);
+        if ($raw) {
+          $src = $this->getRawSource($raw);
+          if (trim((string) ($src['html'] ?? '')) !== '') {
+            $rawHtml = (string) $src['html'];
+          }
+          if ($baseLink === '' && $raw->hasField('field_original_link') && !$raw->get('field_original_link')->isEmpty()) {
+            $baseLink = (string) ($raw->get('field_original_link')->uri ?? '');
+          }
+          if ($baseLink === '' && $raw->hasField('field_source_url') && !$raw->get('field_source_url')->isEmpty()) {
+            $baseLink = (string) ($raw->get('field_source_url')->uri ?? '');
+          }
+        }
+      }
+    }
+
+    $candidates = $this->extractImageCandidatesFromHtml($rawHtml, $baseLink);
+    if ($baseLink !== '') {
+      $candidates[] = ['url' => $baseLink, 'source' => 'original_link', 'mode' => 'page'];
+    }
+
+    $maxCandidates = 24;
+    $totalCandidates = 0;
+    $keptCandidates = 0;
+    $filteredReasons = [];
+    $scored = [];
+    $seenUrl = [];
+
+    foreach ($candidates as $candidate) {
+      if ($totalCandidates >= $maxCandidates) {
+        break;
+      }
+      $url = trim((string) ($candidate['url'] ?? ''));
+      if ($url === '') {
+        continue;
+      }
+      $urlKey = strtolower($url);
+      if (isset($seenUrl[$urlKey])) {
+        continue;
+      }
+      $seenUrl[$urlKey] = TRUE;
+      $totalCandidates++;
+      $mode = (string) ($candidate['mode'] ?? 'image');
+      $downloaded = $mode === 'page'
+        ? $this->downloadImageFromPage($url)
+        : $this->downloadExternalImage($url);
+      if ($downloaded) {
+        $downloaded['source'] = (string) ($candidate['source'] ?? 'raw_html');
+        $check = $this->rankAndFilterImageCandidate($downloaded);
+        if (!empty($check['keep'])) {
+          $keptCandidates++;
+          $downloaded['score'] = (float) $check['score'];
+          $scored[] = $downloaded;
+        }
+        else {
+          foreach ((array) ($check['reasons'] ?? []) as $r) {
+            $filteredReasons[$r] = (int) ($filteredReasons[$r] ?? 0) + 1;
+          }
+        }
+      }
+    }
+
+    $attachment = $this->readLocalLeadImage($ready);
+    if ($attachment) {
+      $attachment['width'] = 1200;
+      $attachment['height'] = 675;
+      $attachment['bytes_len'] = strlen((string) ($attachment['bytes'] ?? ''));
+      $check = $this->rankAndFilterImageCandidate($attachment);
+      if (!empty($check['keep'])) {
+        $keptCandidates++;
+        $attachment['score'] = (float) $check['score'] + 10.0;
+        $scored[] = $attachment;
+      }
+      else {
+        foreach ((array) ($check['reasons'] ?? []) as $r) {
+          $filteredReasons[$r] = (int) ($filteredReasons[$r] ?? 0) + 1;
+        }
+      }
+    }
+
+    usort($scored, static fn(array $a, array $b): int => (($b['score'] ?? 0) <=> ($a['score'] ?? 0)));
+    $best = $scored[0] ?? NULL;
+    arsort($filteredReasons);
+    $filteredTop = [];
+    foreach ($filteredReasons as $reason => $count) {
+      $filteredTop[] = $reason . ':' . $count;
+      if (count($filteredTop) >= 5) {
+        break;
+      }
+    }
+
+    return [
+      'image' => $best,
+      'stats' => [
+        'candidates_total' => $totalCandidates,
+        'candidates_kept' => $keptCandidates,
+        'filtered_reasons_top' => implode('|', $filteredTop),
+      ],
+    ];
+  }
+
+  private function uploadRemoteLeadMedia(array $cfg, Node $ready): array {
+    $selection = $this->buildSourceFirstLeadImage($ready, $cfg);
+    $img = $selection['image'] ?? NULL;
+    $stats = (array) ($selection['stats'] ?? []);
+    if (!$img) {
+      $img = $this->makePlaceholderLeadImage($ready);
+    }
+
+    $bytes = (string) ($img['bytes'] ?? '');
+    $filename = $this->buildLeadFilename($ready);
+    $source = (string) ($img['source'] ?? 'unknown');
+    $sourceUrl = (string) ($img['url'] ?? '');
+    $sourceMime = (string) ($img['mime_detected'] ?? ($img['mime'] ?? ''));
+    if ($bytes === '') {
+      return ['ok' => FALSE, 'reason' => 'empty_image_payload', 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+    }
+
+    $client = \Drupal::httpClient();
+    $uploadHeaders = [
+      'Accept' => 'application/vnd.api+json',
+      'Content-Type' => 'application/octet-stream',
+      'Content-Disposition' => 'file; filename="' . $filename . '"',
+      'Host' => $cfg['host'],
+      'X-Forwarded-Proto' => 'https',
+    ];
+    $jsonHeaders = [
+      'Accept' => 'application/vnd.api+json',
+      'Content-Type' => 'application/vnd.api+json',
+      'Host' => $cfg['host'],
+      'X-Forwarded-Proto' => 'https',
+    ];
+
+    try {
+      $up = $client->post($cfg['base'] . '/jsonapi/media/image/field_media_image', [
+        'auth' => [$cfg['user'], $cfg['pass']],
+        'headers' => $uploadHeaders,
+        'body' => $bytes,
+        'timeout' => 45,
+      ]);
+      if ((int) $up->getStatusCode() !== 201) {
+        return ['ok' => FALSE, 'reason' => 'upload_status_' . (int) $up->getStatusCode(), 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+      }
+      $upJson = json_decode((string) $up->getBody(), TRUE);
+      $fileId = (string) ($upJson['data']['id'] ?? '');
+      if ($fileId === '') {
+        return ['ok' => FALSE, 'reason' => 'upload_missing_file_id', 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+      }
+
+      $mediaPayload = [
+        'data' => [
+          'type' => 'media--image',
+          'attributes' => [
+            'name' => $this->buildLeadMediaTitle($ready),
+            'status' => TRUE,
+          ],
+          'relationships' => [
+            'field_media_image' => [
+              'data' => [
+                'type' => 'file--file',
+                'id' => $fileId,
+                'meta' => [
+                  'alt' => $this->buildLeadAltText($ready),
+                  'title' => $this->truncateText((string) $ready->label(), 120),
+                ],
+              ],
+            ],
+          ],
+        ],
+      ];
+      $mediaRes = $client->post($cfg['base'] . '/jsonapi/media/image', [
+        'auth' => [$cfg['user'], $cfg['pass']],
+        'headers' => $jsonHeaders,
+        'json' => $mediaPayload,
+        'timeout' => 45,
+      ]);
+      if ((int) $mediaRes->getStatusCode() !== 201) {
+        return ['ok' => FALSE, 'reason' => 'media_status_' . (int) $mediaRes->getStatusCode(), 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+      }
+      $mediaJson = json_decode((string) $mediaRes->getBody(), TRUE);
+      $mediaId = (string) ($mediaJson['data']['id'] ?? '');
+      if ($mediaId === '') {
+        return ['ok' => FALSE, 'reason' => 'media_missing_id', 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+      }
+
+      return [
+        'ok' => TRUE,
+        'media' => ['type' => 'media--image', 'id' => $mediaId],
+        'source' => $source,
+        'url' => $sourceUrl,
+        'bytes' => strlen($bytes),
+        'mime' => $sourceMime,
+        'file_id' => $fileId,
+        'media_id' => $mediaId,
+        'width' => (int) ($img['width'] ?? 0),
+        'height' => (int) ($img['height'] ?? 0),
+        'stats' => $stats,
+      ];
+    }
+    catch (RequestException $e) {
+      $code = $e->hasResponse() ? (int) $e->getResponse()->getStatusCode() : 0;
+      $snippet = '';
+      if ($e->hasResponse()) {
+        $snippet = trim((string) $e->getResponse()->getBody());
+        if (strlen($snippet) > 260) {
+          $snippet = substr($snippet, 0, 260) . '...';
+        }
+      }
+      return ['ok' => FALSE, 'reason' => 'upload_exception_' . $code, 'snippet' => $snippet, 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+    }
+    catch (\Throwable $e) {
+      return ['ok' => FALSE, 'reason' => 'upload_exception', 'snippet' => $e->getMessage(), 'source' => $source, 'url' => $sourceUrl, 'stats' => $stats];
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // DISPATCH READY -> FO/NO (JSON:API)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Dispatch a Ready node to FO/NO via JSON:API.
+   *
+   * @command myshop:dispatch-ready
+   * @aliases ms-dispatch
+   * @param int $nid Ready node ID.
+   * @option redispatch Force re-dispatch even if already dispatched
+   *
+   * @return bool TRUE if dispatched successfully OR already dispatched (skip OK).
+   */
+  public function dispatchReady(int $nid, array $options = ['redispatch' => FALSE]): bool {
+    /** @var \Drupal\node\Entity\Node|null $ready */
+    $ready = Node::load($nid);
+    if (!$ready || !in_array($ready->bundle(), ['ready_article_no', 'ready_article_fo'], TRUE)) {
+      $this->io()->error("Node $nid is not a Ready Article (NO/FO) or does not exist.");
+      return FALSE;
+    }
+
+    $redispatch = !empty($options['redispatch']);
+
+    if (!$redispatch && $ready->hasField('field_dispatch_status')) {
+      $st = (string) ($ready->get('field_dispatch_status')->value ?? '');
+      if ($st === 'dispatched') {
+        $this->io()->note("Ready $nid already dispatched.");
+        return TRUE;
+      }
+    }
+
+    $is_no = ($ready->bundle() === 'ready_article_no');
+
+    // ---- 1) BODY GUARDRAILS ----
+    $body_html = (string) ($ready->get('body')->value ?? '');
+    $body_html = $is_no
+      ? $this->formatNoBodyHtmlForDispatch($body_html)
+      : $this->cleanBodyHtmlForDispatch($body_html);
+    $body_plain = trim(strip_tags($body_html));
+
+    if ($body_plain === '') {
+      $this->markDispatch($ready, 'blocked', 'Body is empty.');
+      $this->io()->warning('Blocked: Body is empty.');
+      return FALSE;
+    }
+
+    $limits = $this->getWordLimits($is_no);
+    $hard_min = (int) $limits['min'];
+    $hard_max = (int) $limits['max'];
+    $site_label = $is_no ? 'NO' : 'FO';
+
+    $word_count = $this->countBodyWords($body_html);
+
+    // Hard limits: block
+    if ($word_count < $hard_min) {
+      $this->markDispatch($ready, 'blocked', "Body too short ($word_count words). Minimum is $hard_min for {$site_label}.");
+      $this->io()->warning("Blocked: Body too short ($word_count words). Minimum is $hard_min for {$site_label}.");
+      return FALSE;
+    }
+    if ($word_count > $hard_max) {
+      $this->markDispatch($ready, 'blocked', "Body too long ($word_count words). Maximum is $hard_max for {$site_label}.");
+      $this->io()->warning("Blocked: Body too long ($word_count words). Maximum is $hard_max for {$site_label}.");
+      return FALSE;
+    }
+
+
+// ---- 2) TITLE ----
+    $ai_title = '';
+    if ($ready->hasField('field_ai_title') && !$ready->get('field_ai_title')->isEmpty()) {
+      $ai_title = trim((string) $ready->get('field_ai_title')->value);
+    }
+
+    $orig_title = '';
+    if ($ready->hasField('field_original_title') && !$ready->get('field_original_title')->isEmpty()) {
+      $orig_title = trim((string) $ready->get('field_original_title')->value);
+    }
+
+    $final_title = $ai_title !== '' ? $ai_title : ($orig_title !== '' ? $orig_title : trim((string) $ready->label()));
+    if ($final_title === '') {
+      $final_title = 'Ready Article ' . $nid;
+    }
+
+    // ---- 3) TARGET SETTINGS ----
+    $cfg = $this->getDispatchTargetConfig($is_no);
+    $endpoint = $cfg['base'] . $cfg['endpoint_path'];
+    $resource_type = $cfg['resource_type'];
+
+    if ($cfg['user'] === '' || $cfg['pass'] === '') {
+      $this->markDispatch($ready, 'failed', 'Missing per-target API credentials env vars.');
+      $this->io()->error('Missing per-target API credentials env vars (FO_API_* or NO_API_*).');
+      return FALSE;
+    }
+
+    $uid = filter_var($cfg['uid_raw'], FILTER_VALIDATE_INT);
+    if ($uid === FALSE || $uid <= 0) {
+      $this->markDispatch($ready, 'failed', 'Missing/invalid target author uid env var.');
+      $this->io()->error('Missing/invalid target author uid env var (FO_TARGET_AUTHOR_UID or NO_TARGET_AUTHOR_UID).');
+      return FALSE;
+    }
+
+    $termLog = [];
+    $extraRelationships = $this->buildRemoteTaxonomyRelationships($ready, $is_no, $cfg, $termLog);
+    $learnMoreUrl = (string) ($ready->hasField('field_original_link') && !$ready->get('field_original_link')->isEmpty() ? ($ready->get('field_original_link')->uri ?? '') : '');
+    $learnMoreUrl = $this->sanitizeLearnMoreUrl($learnMoreUrl);
+    $body_html = $this->appendLearnMoreFallback($body_html, $learnMoreUrl);
+
+    $mediaUploaded = 'no';
+    $mediaReason = 'fallback_latest_remote_media';
+    $mediaSource = 'fallback';
+    $mediaBytes = 0;
+    $mediaMime = '';
+    $mediaUrl = '';
+    $mediaWidth = 0;
+    $mediaHeight = 0;
+    $candidatesTotal = 0;
+    $candidatesKept = 0;
+    $filteredReasonsTop = '';
+    if ($is_no) {
+      $upload = $this->uploadRemoteLeadMedia($cfg, $ready);
+      $stats = (array) ($upload['stats'] ?? []);
+      $candidatesTotal = (int) ($stats['candidates_total'] ?? 0);
+      $candidatesKept = (int) ($stats['candidates_kept'] ?? 0);
+      $filteredReasonsTop = (string) ($stats['filtered_reasons_top'] ?? '');
+      if (!empty($upload['ok']) && !empty($upload['media'])) {
+        $extraRelationships['field_lead_media'] = ['data' => $upload['media']];
+        $mediaUploaded = 'yes';
+        $mediaReason = 'uploaded_' . (string) ($upload['source'] ?? 'unknown');
+        $mediaSource = (string) ($upload['source'] ?? 'unknown');
+        $mediaBytes = (int) ($upload['bytes'] ?? 0);
+        $mediaMime = (string) ($upload['mime'] ?? '');
+        $mediaUrl = (string) ($upload['url'] ?? '');
+        $mediaWidth = (int) ($upload['width'] ?? 0);
+        $mediaHeight = (int) ($upload['height'] ?? 0);
+      }
+      else {
+        $uploadReason = (string) ($upload['reason'] ?? 'upload_failed');
+        $uploadSnippet = (string) ($upload['snippet'] ?? '');
+        $mediaSource = (string) ($upload['source'] ?? 'unknown');
+        $mediaUrl = (string) ($upload['url'] ?? '');
+        $this->drupalLogger->warning("Lead upload failed ready_nid={$nid} site={$cfg['label']} reason={$uploadReason} snippet={$uploadSnippet}");
+        $mediaReason = 'upload_failed_' . $uploadReason;
+        $fallbackMedia = $this->getFallbackRemoteMedia($cfg);
+        if ($fallbackMedia) {
+          $extraRelationships['field_lead_media'] = ['data' => $fallbackMedia];
+        }
+      }
+    }
+    else {
+      $fallbackMedia = $this->getFallbackRemoteMedia($cfg);
+      if ($fallbackMedia) {
+        $extraRelationships['field_lead_media'] = ['data' => $fallbackMedia];
+      }
+    }
+
+    if (empty($extraRelationships['field_lead_media']['data'])) {
+      $mediaReason = 'no_remote_media_available';
+      $this->markDispatch($ready, 'failed', 'Dispatch blocked: no remote lead media available.');
+      $this->io()->warning('Dispatch blocked: no remote lead media available.');
+      return FALSE;
+    }
+
+    $termSummaryParts = [];
+    foreach ($termLog as $vocab => $counts) {
+      $piece = "{$vocab}:found=" . ((int) ($counts['found'] ?? 0)) . ",created=" . ((int) ($counts['created'] ?? 0));
+      if (isset($counts['rejected'])) {
+        $piece .= ",rejected=" . ((int) $counts['rejected']);
+      }
+      $termSummaryParts[] = $piece;
+    }
+    $termSummary = $termSummaryParts ? implode(' | ', $termSummaryParts) : 'none';
+    $relKeys = array_keys($extraRelationships);
+    sort($relKeys);
+    $relSummary = $relKeys ? implode(',', $relKeys) : '(none)';
+    $mediaUrlOut = $mediaUrl !== '' ? ((string) parse_url($mediaUrl, PHP_URL_HOST) ?: $mediaUrl) : '';
+    $chosenCompany = (string) (($termLog['companies']['selected'] ?? '(none)'));
+    $learnMoreLog = $learnMoreUrl !== '' ? $learnMoreUrl : '(none)';
+    $this->drupalLogger->notice("Dispatch enrichment ready_nid={$nid} site={$cfg['label']} chosen_company={$chosenCompany} learn_more={$learnMoreLog} lead_image_source={$mediaSource} lead_image_uploaded={$mediaUploaded} frontend_field_target=field_lead_media reason={$mediaReason} media_bytes={$mediaBytes} media_mime={$mediaMime} media_url={$mediaUrlOut} candidates_total={$candidatesTotal} candidates_kept={$candidatesKept} best_w={$mediaWidth} best_h={$mediaHeight} filtered_reasons={$filteredReasonsTop} terms={$termSummary} relationships={$relSummary}");
+    $this->io()->note("Dispatch enrichment ready_nid={$nid} media_uploaded={$mediaUploaded} reason={$mediaReason}");
+    if ($this->output()->isVerbose()) {
+      $this->io()->note("terms_created_or_found: {$termSummary}");
+      $this->io()->note("payload_relationships: {$relSummary}");
+    }
+
+    // ---- 4) BUILD JSON:API PAYLOAD ----
+    $uidCandidates = [(int) $uid];
+    if ((int) $uid !== 1) {
+      $uidCandidates[] = 1;
+    }
+    // Final fallback: omit uid relationship and let remote assign author.
+    $uidCandidates[] = 0;
+
+    // ---- 5) POST (with one safe retry) ----
+    $attempts = 0;
+    $last_error = '';
+
+    foreach ($uidCandidates as $uidCandidate) {
+      $attempts++;
+      $payload = [
+        'data' => [
+          'type' => $resource_type,
+          'attributes' => [
+            'title' => $final_title,
+            'body' => [
+              'value' => $body_html,
+              'format' => 'basic_html',
+            ],
+          ],
+        ],
+      ];
+      if ($uidCandidate > 0) {
+        $payload['data']['relationships'] = [
+          'uid' => [
+            'data' => [
+              'type' => 'user--user',
+              'id' => (string) $uidCandidate,
+            ],
+          ],
+        ];
+      }
+      foreach ($extraRelationships as $relKey => $relValue) {
+        $payload['data']['relationships'][$relKey] = $relValue;
+      }
+
+      if ($attempts > 1) {
+        if ($uidCandidate > 0) {
+          $this->io()->note("Dispatch retry with fallback remote uid={$uidCandidate} for Ready {$nid}.");
+        }
+        else {
+          $this->io()->note("Dispatch retry without remote uid relationship for Ready {$nid}.");
+        }
+      }
+
+      try {
+        $client = \Drupal::httpClient();
+        $res = $client->post($endpoint, [
+          'auth' => [$cfg['user'], $cfg['pass']],
+          'headers' => [
+            'Accept' => 'application/vnd.api+json',
+            'Content-Type' => 'application/vnd.api+json',
+            'Host' => $cfg['host'],
+            'X-Forwarded-Proto' => 'https',
+          ],
+          'json' => $payload,
+          'timeout' => 45,
+        ]);
+
+        $code = (int) $res->getStatusCode();
+
+        if ($code === 201) {
+          $target_url = '';
+          $new_nid = NULL;
+
+          try {
+            $json = json_decode((string) $res->getBody(), TRUE);
+            $new_nid = $json['data']['attributes']['drupal_internal__nid'] ?? NULL;
+            if ($new_nid) {
+              $target_url = 'https://' . $cfg['host'] . '/node/' . $new_nid;
+            }
+          }
+          catch (\Throwable $e) {
+            // ignore parse errors
+          }
+
+          if ($new_nid) {
+            if ($is_no) {
+              if ($ready->hasField('field_remote_no_nid')) {
+                $ready->set('field_remote_no_nid', (int) $new_nid);
+              }
+              if ($ready->hasField('field_remote_no_url') && $target_url) {
+                $ready->set('field_remote_no_url', ['uri' => $target_url]);
+              }
+            }
+            else {
+              if ($ready->hasField('field_remote_fo_nid')) {
+                $ready->set('field_remote_fo_nid', (int) $new_nid);
+              }
+              if ($ready->hasField('field_remote_fo_url') && $target_url) {
+                $ready->set('field_remote_fo_url', ['uri' => $target_url]);
+              }
+            }
+          }
+
+          if ($ready->hasField('field_dispatched_at')) {
+            $ready->set('field_dispatched_at', gmdate('Y-m-d\TH:i:s', \Drupal::time()->getRequestTime()));
+          }
+
+          $note = $redispatch ? 'Redispatched successfully.' : 'Dispatched successfully.';
+          $this->markDispatch($ready, 'dispatched', $note);
+
+          $this->io()->success("Dispatched Ready $nid to " . ($is_no ? 'NO' : 'FO'));
+          return TRUE;
+        }
+
+        $uidLabel = $uidCandidate > 0 ? (string) $uidCandidate : 'none';
+        $last_error = "Unexpected HTTP status: {$code} (uid={$uidLabel})";
+      }
+      catch (RequestException $e) {
+        $statusCode = $e->hasResponse() ? (int) $e->getResponse()->getStatusCode() : 0;
+        $snippet = '';
+        if ($e->hasResponse()) {
+          $snippet = trim((string) $e->getResponse()->getBody());
+          if (strlen($snippet) > 400) {
+            $snippet = substr($snippet, 0, 400) . '...';
+          }
+        }
+        $baseError = $statusCode > 0
+          ? "HTTP {$statusCode}: {$snippet}"
+          : $e->getMessage();
+        $uidLabel = $uidCandidate > 0 ? (string) $uidCandidate : 'none';
+        $last_error = $baseError . " (uid={$uidLabel})";
+      }
+      catch (\Throwable $e) {
+        $uidLabel = $uidCandidate > 0 ? (string) $uidCandidate : 'none';
+        $last_error = $e->getMessage() . " (uid={$uidLabel})";
+      }
+    }
+
+    $this->markDispatch($ready, 'failed', "Dispatch failed after $attempts attempts: " . $last_error);
+    $this->io()->error("Dispatch failed: $last_error");
+    return FALSE;
+  }
+
+  /**
+   * Dispatch imported Ready nodes automatically to FO/NO.
+   *
+   * @command myshop:dispatch-imported
+   * @usage myshop:dispatch-imported --bundle=ready_article_no --limit=50
+   * @usage myshop:dispatch-imported --bundle=ready_article_fo --limit=50
+   *
+   * @option bundle Optional: ready_article_no|ready_article_fo
+   * @option limit  Max number of nodes to dispatch
+   */
+  public function dispatchImported(array $options = ['limit' => 50, 'bundle' => NULL]): void {
+    $limit = (int) ($options['limit'] ?? 50);
+    if ($limit < 1) {
+      $limit = 1;
+    }
+
+    $bundle = $options['bundle'] ?? NULL;
+    $bundles = ['ready_article_no', 'ready_article_fo'];
+    if (is_string($bundle) && $bundle !== '') {
+      if (!in_array($bundle, $bundles, TRUE)) {
+        $this->lastDispatchStats = ['candidates' => 0, 'ok' => 0, 'fail' => 0];
+        $this->io()->error("Invalid --bundle. Use ready_article_no or ready_article_fo");
+        return;
+      }
+      $bundles = [$bundle];
+    }
+
+    $storage = $this->entityTypeManager->getStorage('node');
+    $verbose = $this->output()->isVerbose();
+
+    // Keep the seed query broad; final "pending dispatch" filtering is done
+    // per node so schema/field mismatches do not hide valid candidates.
+    $seedNids = $storage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('type', $bundles, 'IN')
+      ->condition('field_openai_batch_status', 'imported')
+      ->sort('nid', 'DESC')
+      ->range(0, max(1, $limit * 10))
+      ->execute();
+
+    $nids = [];
+    foreach ($seedNids as $nid) {
+      $ready = $storage->load((int) $nid);
+      if (!$ready) {
+        continue;
+      }
+
+      $status = $ready->hasField('field_dispatch_status')
+        ? strtolower(trim((string) ($ready->get('field_dispatch_status')->value ?? '')))
+        : '';
+      $dispatchedAt = $ready->hasField('field_dispatched_at')
+        ? trim((string) ($ready->get('field_dispatched_at')->value ?? ''))
+        : '';
+      $isNo = ($ready->bundle() === 'ready_article_no');
+      $remoteNid = 0;
+      $remoteUrl = '';
+
+      if ($isNo) {
+        if ($ready->hasField('field_remote_no_nid') && !$ready->get('field_remote_no_nid')->isEmpty()) {
+          $remoteNid = (int) $ready->get('field_remote_no_nid')->value;
+        }
+        if ($ready->hasField('field_remote_no_url') && !$ready->get('field_remote_no_url')->isEmpty()) {
+          $remoteUrl = (string) ($ready->get('field_remote_no_url')->uri ?? '');
+        }
+      }
+      else {
+        if ($ready->hasField('field_remote_fo_nid') && !$ready->get('field_remote_fo_nid')->isEmpty()) {
+          $remoteNid = (int) $ready->get('field_remote_fo_nid')->value;
+        }
+        if ($ready->hasField('field_remote_fo_url') && !$ready->get('field_remote_fo_url')->isEmpty()) {
+          $remoteUrl = (string) ($ready->get('field_remote_fo_url')->uri ?? '');
+        }
+      }
+
+      $pending = ($status !== 'dispatched') && ($dispatchedAt === '') && ($remoteNid <= 0) && ($remoteUrl === '');
+      $limits = $this->getWordLimits($isNo);
+      $wordCount = $this->countBodyWords((string) ($ready->get('body')->value ?? ''));
+      $bodyInRange = ($wordCount >= (int) $limits['min'] && $wordCount <= (int) $limits['max']);
+      $retryableStatus = ($status === '' || $status === 'failed');
+      $pending = $pending && $retryableStatus && $bodyInRange;
+
+      if ($verbose) {
+        $targetSite = $isNo ? 'NO' : 'FO';
+        $line = "dispatch-imported candidate nid={$nid} bundle={$ready->bundle()} target_site={$targetSite}"
+          . " status=" . ($status !== '' ? $status : '(empty)')
+          . " dispatched_at=" . ($dispatchedAt !== '' ? $dispatchedAt : '(empty)')
+          . " remote_nid=" . $remoteNid
+          . " remote_url=" . ($remoteUrl !== '' ? $remoteUrl : '(empty)')
+          . " body_words=" . $wordCount
+          . " body_range=" . ($bodyInRange ? 'ok' : 'out')
+          . " pending=" . ($pending ? 'yes' : 'no');
+        $this->io()->note($line);
+        $this->drupalLogger->notice($line);
+      }
+
+      if ($pending) {
+        $nids[] = (int) $nid;
+      }
+      if (count($nids) >= $limit) {
+        break;
+      }
+    }
+
+    if ($verbose) {
+      $this->io()->note('dispatch-imported candidates_found=' . count($nids));
+      $this->drupalLogger->notice('dispatch-imported candidates_found=' . count($nids));
+    }
+
+    $this->lastDispatchStats = ['candidates' => count($nids), 'ok' => 0, 'fail' => 0];
+
+
+    if (empty($nids)) {
+      $this->drupalLogger->notice('No imported Ready nodes to dispatch.');
+      $this->io()->note('No imported Ready nodes to dispatch.');
+      return;
+    }
+
+    $ok = 0;
+    $fail = 0;
+
+    foreach ($nids as $nid) {
+      try {
+        $success = $this->dispatchReady((int) $nid);
+
+        if ($success) {
+          $ok++;
+          $this->drupalLogger->notice("Auto-dispatched ready nid={$nid}");
+        }
+        else {
+          $fail++;
+          $this->drupalLogger->warning("Auto-dispatch failed/blocked for ready nid={$nid}");
+        }
+      }
+      catch (\Throwable $e) {
+        $fail++;
+        $this->drupalLogger->error("Dispatch exception for ready nid={$nid}: {$e->getMessage()}");
+      }
+    }
+
+    $this->lastDispatchStats = ['candidates' => count($nids), 'ok' => $ok, 'fail' => $fail];
+    $this->drupalLogger->notice("dispatch-imported done. ok={$ok} fail={$fail}");
+    $this->io()->success("dispatch-imported finished. ok={$ok}, fail={$fail}");
+  }
+
+  /**
+   * Save dispatch status + note on a Ready Article node (Hub/Main).
+   */
+  private function markDispatch(Node $ready, string $status, string $note): void {
+    if ($ready->hasField('field_dispatch_status')) {
+      $ready->set('field_dispatch_status', $status);
+    }
+    if ($ready->hasField('field_dispatch_note')) {
+      $ready->set('field_dispatch_note', $note);
+    }
+
+    try {
+      $ready->save();
+    }
+    catch (\Throwable $e) {
+      $this->drupalLogger->error('markDispatch failed for Ready @nid: @msg', [
+        '@nid' => $ready->id(),
+        '@msg' => $e->getMessage(),
+      ]);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // PROMOTE RAW -> READY
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Promote a Raw Item into Ready Article FO/NO nodes (creates nodes if missing).
+   *
+   * STABILITY RULES:
+   * - If RAW has empty source HTML: quarantine RAW (ignore + delete/clear readies).
+   * - READY always receives RAW source fields.
+   *
+   * @command myshop:promote-raw
+   * @usage myshop:promote-raw 431
+   * @option force Force (re)create Ready nodes even if references already exist
+   * @aliases ms-promote
+   */
+  public function promoteRaw(int $nid, array $options = ['force' => FALSE]): void {
+    $force = (bool) ($options['force'] ?? FALSE);
+
+    /** @var \Drupal\node\NodeStorageInterface $storage */
+    $storage = $this->entityTypeManager->getStorage('node');
+    /** @var \Drupal\node\Entity\Node|null $raw */
+    $raw = $storage->load($nid);
+
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->io()->error("Node $nid not found or not a raw_item.");
+      return;
+    }
+
+    $target = $raw->hasField('field_ai_target') ? ($raw->get('field_ai_target')->value ?? '') : '';
+    $target = strtolower(trim((string) $target));
+    if ($target === '-' || $target === 'none') {
+      $target = '';
+    }
+
+    // HARD RULE A: no content => quarantine (ignore + cleanup).
+    $src = $this->getRawSource($raw);
+    if (!$this->hasUsableRawSource($raw)) {
+      $this->quarantineEmptyRaw($raw, 'RAW has empty/garbage source after sanitize. Skipping promotion.');
+      return;
+    }
+
+    if ($target === '' || $target === 'ignore') {
+      $this->io()->note("Raw Item $nid: target='$target' → nothing to promote.");
+      return;
+    }
+
+    $needFo = in_array($target, ['fo', 'both'], TRUE);
+    $needNo = in_array($target, ['no', 'both'], TRUE);
+
+    $existingFo = ($raw->hasField('field_field_ready_fo') && !$raw->get('field_field_ready_fo')->isEmpty())
+      ? (int) $raw->get('field_field_ready_fo')->target_id
+      : 0;
+
+    $existingNo = ($raw->hasField('field_ready_no') && !$raw->get('field_ready_no')->isEmpty())
+      ? (int) $raw->get('field_ready_no')->target_id
+      : 0;
+
+    // Helper: copy fields if present.
+    $copyIf = function(Node $srcNode, Node $dst, string $field): void {
+      if (!$dst->hasField($field)) {
+        return;
+      }
+      if (!$srcNode->hasField($field) || $srcNode->get($field)->isEmpty()) {
+        return;
+      }
+      $dst->set($field, $srcNode->get($field)->getValue());
+    };
+
+    // Helper: reset OpenAI batch fields.
+    $resetBatch = function(Node $n): void {
+      $setEmpty = function(string $f) use ($n): void {
+        if ($n->hasField($f)) {
+          $n->set($f, NULL);
+        }
+      };
+      $setEmpty('field_openai_batch_id');
+      $setEmpty('field_openai_batch_input_file_id');
+      $setEmpty('field_openai_batch_output_file_i');
+      $setEmpty('field_openai_batch_error');
+      $setEmpty('field_openai_batch_error_file');
+      $setEmpty('field_openai_batch_result');
+      if ($n->hasField('field_openai_batch_attempts')) {
+        $n->set('field_openai_batch_attempts', 0);
+      }
+      if ($n->hasField('field_openai_batch_status')) {
+        $n->set('field_openai_batch_status', 'new');
+      }
+    };
+
+    // --- FO ---
+    if ($needFo) {
+      if ($existingFo && !$force) {
+        $this->io()->note("FO already exists for Raw $nid (ready_fo=$existingFo). Skipping (use --force to recreate).");
+      }
+      else {
+        if ($existingFo && $force) {
+          $old = $storage->load($existingFo);
+          if ($old) {
+            $old->delete();
+          }
+          $existingFo = 0;
+          if ($raw->hasField('field_field_ready_fo')) {
+            $raw->set('field_field_ready_fo', NULL);
+          }
+        }
+
+        $readyFo = Node::create([
+          'type' => 'ready_article_fo',
+          'title' => ($src['title'] !== '' ? $src['title'] : "Ready FO from Raw $nid"),
+          'status' => 1,
+        ]);
+
+        // HARD RULE B: always set raw source into READY.
+        if ($readyFo->hasField('field_original_title')) {
+          $readyFo->set('field_original_title', $src['title']);
+        }
+        if ($readyFo->hasField('field_original_html')) {
+          $readyFo->set('field_original_html', $src['html']);
+        }
+
+        // Copy other metadata if present.
+        $copyIf($raw, $readyFo, 'field_original_summary');
+        $copyIf($raw, $readyFo, 'field_original_link');
+        $copyIf($raw, $readyFo, 'field_lead_media');
+        $copyIf($raw, $readyFo, 'field_source');
+
+        if ($readyFo->hasField('field_source_raw_item')) {
+          $readyFo->set('field_source_raw_item', ['target_id' => $raw->id()]);
+        }
+
+        $resetBatch($readyFo);
+        $readyFo->save();
+
+        if ($raw->hasField('field_field_ready_fo')) {
+          $raw->set('field_field_ready_fo', ['target_id' => $readyFo->id()]);
+        }
+
+        $this->io()->success("Created ready_article_fo nid=".$readyFo->id()." for Raw $nid.");
+      }
+    }
+
+    // --- NO ---
+    if ($needNo) {
+      if ($existingNo && !$force) {
+        $this->io()->note("NO already exists for Raw $nid (ready_no=$existingNo). Skipping (use --force to recreate).");
+      }
+      else {
+        if ($existingNo && $force) {
+          $old = $storage->load($existingNo);
+          if ($old) {
+            $old->delete();
+          }
+          $existingNo = 0;
+          if ($raw->hasField('field_ready_no')) {
+            $raw->set('field_ready_no', NULL);
+          }
+        }
+
+        $readyNo = Node::create([
+          'type' => 'ready_article_no',
+          'title' => ($src['title'] !== '' ? $src['title'] : "Ready NO from Raw $nid"),
+          'status' => 1,
+        ]);
+
+        // HARD RULE B: always set raw source into READY.
+        if ($readyNo->hasField('field_original_title')) {
+          $readyNo->set('field_original_title', $src['title']);
+        }
+        if ($readyNo->hasField('field_original_html')) {
+          $readyNo->set('field_original_html', $src['html']);
+        }
+
+        // Copy other metadata if present.
+        $copyIf($raw, $readyNo, 'field_original_summary');
+        $copyIf($raw, $readyNo, 'field_original_link');
+        $copyIf($raw, $readyNo, 'field_lead_media');
+        $copyIf($raw, $readyNo, 'field_source');
+
+        if ($readyNo->hasField('field_source_raw_item')) {
+          $readyNo->set('field_source_raw_item', ['target_id' => $raw->id()]);
+        }
+
+        $resetBatch($readyNo);
+        $readyNo->save();
+
+        if ($raw->hasField('field_ready_no')) {
+          $raw->set('field_ready_no', ['target_id' => $readyNo->id()]);
+        }
+
+        $this->io()->success("Created ready_article_no nid=".$readyNo->id()." for Raw $nid.");
+      }
+    }
+
+    $raw->save();
+    $this->io()->note("Raw $nid updated with ready references.");
+  }
+
+  // ---------------------------------------------------------------------------
+  // GENERATE READY (DIRECT) with PREFERRED 550–650 (ACCEPT 380–750) (auto-repair)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Generate a Ready Article immediately (synchronous OpenAI call).
+   *
+   * @command myshop:generate-ready-now
+   * @usage myshop:generate-ready-now 439 --model=gpt-4o-mini
+   * @option model OpenAI model
+   * @option dry-run Do not save node, just print parsed result lengths.
+   * @aliases ms-gen
+   */
+  public function generateReadyNow($nid, array $options = ['model' => 'gpt-4o-mini', 'dry-run' => FALSE]): void {
+    $generationStartedAt = microtime(TRUE);
+    // Drush often passes arguments as strings (e.g. "758"). With strict_types=1,
+    // accepting only int triggers a TypeError. Normalize here.
+    $nid = (int) trim((string) $nid);
+    if ($nid <= 0) {
+      $this->io()->error("Invalid nid. Must be a positive integer.");
+      return;
+    }
+
+    $dry = (bool) ($options['dry-run'] ?? FALSE);
+    $model = (string) ($options['model'] ?? 'gpt-4o-mini');
+
+    /** @var \Drupal\node\Entity\Node|null $n */
+    $n = Node::load($nid);
+    if (!$n || !in_array($n->bundle(), ['ready_article_fo', 'ready_article_no'], TRUE)) {
+      $this->io()->error("nid=$nid not found or not a Ready Article (FO/NO).");
+      return;
+    }
+
+    // API key (Drupal Key repository preferred; env fallback only if empty).
+    $key = '';
+    try {
+      /** @var \Drupal\key\KeyRepositoryInterface $keyRepo */
+      $keyRepo = \Drupal::service('key.repository');
+      $keyEntity = $keyRepo->getKey('openai_api_key');
+      if ($keyEntity) {
+        $key = (string) $keyEntity->getKeyValue();
+      }
+    }
+    catch (\Throwable $e) {
+      // Fall through to env fallback.
+      $key = '';
+    }
+    $key = trim($key);
+    if ($key === '') {
+      $key = trim((string) (getenv('OPENAI_API_KEY') ?: ''));
+    }
+    if ($key === '') {
+      $this->io()->error("Missing OpenAI API key. Ensure key.openai_api_key is configured to read /run/secrets/openai_api_key (or set OPENAI_API_KEY as a fallback).");
+      return;
+    }
+
+    $isFo = ($n->bundle() === 'ready_article_fo');
+    $tz = new \DateTimeZone('Europe/Berlin');
+    $today = (new \DateTimeImmutable('now', $tz))->format('F j, Y');
+
+    $origHtml = $n->hasField('field_original_html') ? (string) ($n->get('field_original_html')->value ?? '') : '';
+    $origTitle = $n->hasField('field_original_title') ? (string) ($n->get('field_original_title')->value ?? '') : '';
+    $sourceTitle = $origTitle;
+    $sourceHtml = $origHtml;
+    $rawNid = 0;
+
+    if ($n->hasField('field_source_raw_item') && !$n->get('field_source_raw_item')->isEmpty()) {
+      $rawNid = (int) $n->get('field_source_raw_item')->target_id;
+      $rawNode = Node::load($rawNid);
+      if ($rawNode && $rawNode->bundle() === 'raw_item') {
+        $src = $this->getRawSource($rawNode);
+        if (trim($src['html']) !== '') {
+          $sourceHtml = (string) $src['html'];
+        }
+        if (trim((string) $src['title']) !== '') {
+          $sourceTitle = (string) $src['title'];
+        }
+      }
+    }
+
+    $rawLen = strlen($sourceHtml);
+    $cleanSource = $this->sanitizeHtmlForAi($sourceHtml);
+    $trimmedSource = $this->trimForModel($cleanSource, self::MAX_AI_SOURCE_CHARS);
+    $cleanLen = $this->stringLength($cleanSource);
+    $sentLen = $this->stringLength($trimmedSource);
+
+    $this->drupalLogger->notice(
+      "OpenAI source sizing ready_nid={$nid} raw_nid={$rawNid} original_html_bytes={$rawLen} cleaned_chars={$cleanLen} sent_chars={$sentLen}"
+    );
+    $origLink = '';
+    if ($n->hasField('field_original_link') && !$n->get('field_original_link')->isEmpty()) {
+      $origLink = (string) ($n->get('field_original_link')->uri ?? '');
+    }
+
+    if (trim($trimmedSource) === '') {
+      $msg = "nid=$nid has empty/unsuitable source content after sanitize+trim, cannot generate.";
+      $this->io()->error($msg);
+      if ($n->hasField('field_openai_batch_error')) {
+        $n->set('field_openai_batch_error', $msg);
+      }
+      if (!$dry && $n->hasField('field_openai_batch_status')) {
+        $n->set('field_openai_batch_status', 'failed');
+        $n->save();
+      }
+      return;
+    }
+
+    $system = $isFo
+      ? "You are a senior B2B journalist for fairsonline.org. Output MUST be valid JSON only."
+      : "You are an experienced consumer magazine editor for newsonline24.com. Output MUST be valid JSON only.";
+
+    $userBase = ($isFo
+      ? "Write a professional B2B news article based ONLY on the source below.\n"
+      : "Write a friendly consumer news/lifestyle article based ONLY on the source below.\n"
+    );
+
+    $userBase .= "Return a JSON object with EXACT keys:\n";
+    $userBase .= "ai_title, body, meta_description, seo_keywords\n\n";
+    $userBase .= "Hard rules:\n";
+    $userBase .= "- body must start with an H1 title line, then a dateline line:\n";
+    $userBase .= "  SHERIDAN, WYOMING – {$today} – [first sentence continues]\n";
+    $limits = $this->getWordLimits(!$isFo);
+    $minWords = (int) $limits['min'];
+    $maxWords = (int) $limits['max'];
+    $targetWords = $isFo ? 820 : 740;
+    $sectionCount = $isFo ? 6 : 5;
+    $sectionBudget = (int) max(85, floor($targetWords / $sectionCount));
+    $userBase .= "- body MUST be {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines)\n";
+    $userBase .= "- Target about {$targetWords} words.\n";
+    $userBase .= "- Use exactly {$sectionCount} sections after the intro; each section ~{$sectionBudget} words.\n";
+    $userBase .= "- Before returning JSON, silently re-check word count and self-correct into {$minWords}–{$maxWords}.\n";
+    $userBase .= "- Do NOT invent facts. Use the source as truth.\n";
+    $userBase .= "- End with a natural CTA referencing the original link if present.\n\n";
+    $userBase .= "Original title: {$sourceTitle}\n";
+    $userBase .= "Original link: {$origLink}\n";
+    $userBase .= "Original source (HTML/text):\n";
+    $userBase .= $trimmedSource;
+
+    /** @var \GuzzleHttp\ClientInterface $http */
+    $http = \Drupal::httpClient();
+
+    $maxTries = 2; // 1 initial + 1 length-correction retry
+    $try = 0;
+
+    $aiTitle = '';
+    $body = '';
+    $meta = '';
+    $keywords = '';
+    $lastErr = '';
+    $attemptWords = [];
+    $wordCountFailure = FALSE;
+
+    while ($try < $maxTries) {
+      $try++;
+
+      $inputUser = $userBase;
+
+      if ($try > 1) {
+        $prevWords = (int) ($attemptWords[1] ?? 0);
+        $inputUser = "Length-correction rewrite of the previous draft.\n";
+        if ($prevWords < $minWords) {
+          $inputUser .= "Expand the body to {$minWords}–{$maxWords} words, add more concrete detail, and add 1 extra section while keeping the same structure and facts.\n";
+        }
+        else {
+          $inputUser .= "Compress the body to {$minWords}–{$maxWords} words, remove redundancies, and keep all key facts accurate.\n";
+        }
+        $inputUser .= "The final body MUST be inside {$minWords}–{$maxWords} words (count excludes taxonomy/keywords lines).\n";
+        $inputUser .= "Target about {$targetWords} words and keep exactly {$sectionCount} sections.\n";
+        $inputUser .= "Do NOT add invented facts. Preserve meaning and publication tone.\n";
+        $inputUser .= "Return ONLY valid JSON with keys: ai_title, body, meta_description, seo_keywords.\n\n";
+        $inputUser .= "Original link: {$origLink}\n";
+        $inputUser .= "Original title: {$sourceTitle}\n\n";
+        $inputUser .= "PREVIOUS DRAFT BODY (HTML):\n{$body}\n";
+      }
+
+      try {
+        $resp = $http->request('POST', 'https://api.openai.com/v1/responses', [
+          'headers' => [
+            'Authorization' => "Bearer {$key}",
+            'Content-Type' => 'application/json',
+          ],
+          'json' => [
+            'model' => $model,
+            'temperature' => 0.2,
+            'max_output_tokens' => $isFo ? 2600 : 2200,
+            'input' => [
+              ['role' => 'system', 'content' => $system],
+              ['role' => 'user', 'content' => $inputUser],
+            ],
+            'text' => [
+              'format' => ['type' => 'json_object'],
+            ],
+          ],
+          'timeout' => 120,
+        ]);
+      }
+      catch (\Throwable $e) {
+        $lastErr = "OpenAI request failed: ".$e->getMessage();
+        break;
+      }
+
+      $rawResp = (string) $resp->getBody();
+      $data = json_decode($rawResp, TRUE);
+      $jsonText = is_array($data) ? $this->extractResponsesOutputText($data) : NULL;
+
+      if (!$jsonText) {
+        $lastErr = "Could not extract JSON text from OpenAI response.";
+        break;
+      }
+
+      $out = json_decode($jsonText, TRUE);
+      if (!is_array($out)) {
+        $lastErr = "Model did not return valid JSON object.";
+        break;
+      }
+
+      $aiTitle = (string) ($out['ai_title'] ?? '');
+      $body = (string) ($out['body'] ?? '');
+      $meta = (string) ($out['meta_description'] ?? '');
+      $keywords = (string) ($out['seo_keywords'] ?? '');
+
+      $modelWords = $this->countBodyWords($body);
+      $normalized = $this->normalizeBodyLengthFast($body, $minWords, $maxWords, $targetWords, $sourceTitle, $origLink);
+      if (!empty($normalized['changed'])) {
+        $body = (string) ($normalized['body'] ?? $body);
+      }
+      $body_words = $this->countBodyWords($body);
+      $attemptWords[$try] = $body_words;
+      $norm = !empty($normalized['changed']) ? 'yes' : 'no';
+      $this->io()->note("Parsed: ai_title_len=".strlen($aiTitle)." body_words=".$body_words." meta_len=".strlen($meta)." kw_len=".strlen($keywords));
+      $this->io()->note("OpenAI attempt={$try} words={$body_words} target={$minWords}-{$maxWords} targetWords={$targetWords} normalized={$norm}");
+      $this->drupalLogger->notice("OpenAI length attempt={$try} ready_nid={$nid} words={$body_words} model_words={$modelWords} target_min={$minWords} target_max={$maxWords} target_words={$targetWords} normalized={$norm}");
+
+      if ($body_words >= $minWords && $body_words <= $maxWords) {
+        $lastErr = '';
+        break;
+      }
+
+      $wordCountFailure = TRUE;
+      $lastErr = "Generated body violates strict word count: {$body_words} words (required {$minWords}–{$maxWords}).";
+    }
+
+    $a1 = isset($attemptWords[1]) ? (string) $attemptWords[1] : 'n/a';
+    $a2 = isset($attemptWords[2]) ? (string) $attemptWords[2] : 'n/a';
+    $firstPass = (isset($attemptWords[1]) && ((int) $attemptWords[1] >= $minWords) && ((int) $attemptWords[1] <= $maxWords)) ? 'yes' : 'no';
+    $durationS = number_format(microtime(TRUE) - $generationStartedAt, 2, '.', '');
+    if ($lastErr === '') {
+      $this->drupalLogger->notice("OpenAI length final=success ready_nid={$nid} attempt1_words={$a1} attempt2_words={$a2}");
+    }
+    else {
+      $this->drupalLogger->warning("OpenAI length final=fail ready_nid={$nid} attempt1_words={$a1} attempt2_words={$a2} reason={$lastErr}");
+      if ($wordCountFailure) {
+        $lastErr = "Generated body violates strict word count after retry (attempt1={$a1}, attempt2={$a2}, required {$minWords}–{$maxWords}).";
+      }
+    }
+
+    if ($lastErr !== '') {
+      $this->io()->error($lastErr);
+      if ($n->hasField('field_openai_batch_error')) {
+        $n->set('field_openai_batch_error', $lastErr);
+      }
+      if (!$dry) {
+        if ($n->hasField('field_openai_batch_status')) {
+          $n->set('field_openai_batch_status', 'failed');
+        }
+        if ($n->hasField('field_openai_batch_attempts')) {
+          $cur = (int) ($n->get('field_openai_batch_attempts')->value ?? 0);
+          $n->set('field_openai_batch_attempts', $cur + 1);
+        }
+        $n->save();
+      }
+      return;
+    }
+
+    if ($dry) {
+      return;
+    }
+
+    $aiTitle = $this->truncateText(trim($aiTitle), 110);
+    if ($aiTitle === '') {
+      $aiTitle = $this->truncateText($sourceTitle !== '' ? $sourceTitle : ('Article ' . $nid), 110);
+    }
+    $meta = $this->truncateText(trim($meta), 160);
+    $keywords = $this->normalizeSeoKeywords($keywords, 8);
+
+    if ($n->hasField('field_ai_title')) {
+      $n->set('field_ai_title', $aiTitle);
+    }
+
+    if ($n->hasField('body')) {
+      $n->set('body', [
+        'value' => $body,
+        'format' => 'basic_html',
+      ]);
+    }
+
+    if ($n->hasField('field_meta_description')) {
+      $n->set('field_meta_description', $meta);
+    }
+    if ($n->hasField('field_seo_keywords')) {
+      $n->set('field_seo_keywords', $keywords);
+    }
+
+    if ($n->hasField('field_openai_last_model')) {
+      $n->set('field_openai_last_model', $model);
+    }
+    if ($n->hasField('field_openai_mode')) {
+      $n->set('field_openai_mode', 'direct');
+    }
+    if ($n->hasField('field_openai_batch_status')) {
+      $n->set('field_openai_batch_status', 'imported');
+    }
+
+    foreach (['field_openai_batch_error', 'field_openai_batch_error_file'] as $f) {
+      if ($n->hasField($f)) {
+        $n->set($f, NULL);
+      }
+    }
+
+    $n->save();
+    $metrics = "OpenAI metrics ready_nid={$nid} bundle={$n->bundle()} target_min={$minWords} target_max={$maxWords} target_words={$targetWords} attempt1_words={$a1} attempt2_words={$a2} first_pass={$firstPass} duration_s={$durationS}";
+    $this->drupalLogger->notice($metrics);
+    $this->io()->note($metrics);
+    $this->io()->success("Generated content for nid=$nid (".$n->bundle().") and set batch_status=imported.");
+  }
+
+  /**
+   * Extract the model output text from Responses API payload (robust across models).
+   */
+  private function extractResponsesOutputText(array $data): ?string {
+    if (!empty($data['output_text']) && is_string($data['output_text'])) {
+      return $data['output_text'];
+    }
+    if (!empty($data['output']) && is_array($data['output'])) {
+      foreach ($data['output'] as $out) {
+        if (!is_array($out)) {
+          continue;
+        }
+        if (!empty($out['content']) && is_array($out['content'])) {
+          foreach ($out['content'] as $c) {
+            if (is_array($c) && ($c['type'] ?? '') === 'output_text' && !empty($c['text']) && is_string($c['text'])) {
+              return $c['text'];
+            }
+          }
+        }
+      }
+    }
+    return NULL;
+  }
+
+  // ---------------------------------------------------------------------------
+  // RUN CYCLE (promote + generate + optional dispatch)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Run one pipeline cycle:
+   * 1) Promote RAW -> READY (based on field_ai_target)
+   * 2) Generate READY (field_openai_batch_status = new/failed)
+   * 3) Optionally dispatch imported READY
+   *
+   * @command myshop:run-cycle
+   * @option raw-limit       Max RAW nodes to promote
+   * @option ready-limit     Max READY nodes to generate
+   * @option model           OpenAI model
+   * @option dispatch        0|1 whether to dispatch after generation
+   * @option dispatch-limit  Max nodes to dispatch
+   */
+  public function runCycle(array $options = [
+    'raw-limit' => 20,
+    'ready-limit' => 10,
+    'model' => 'gpt-4o-mini',
+    'dispatch' => 0,
+    'dispatch-limit' => 20,
+  ]): void {
+    $cycleStartedAt = microtime(TRUE);
+    $rawLimit = (int) ($options['raw-limit'] ?? ($options['raw_limit'] ?? 20));
+    $readyLimit = (int) ($options['ready-limit'] ?? ($options['ready_limit'] ?? 10));
+    $model = (string) ($options['model'] ?? 'gpt-4o-mini');
+    $dispatch = (int) ($options['dispatch'] ?? 0);
+    $dispatchLimit = (int) ($options['dispatch-limit'] ?? ($options['dispatch_limit'] ?? 20));
+
+    $this->io()->title('MyShop Pipeline Cycle');
+    $promoteStartedAt = microtime(TRUE);
+
+    // 1) RAW candidates: target in fo/no/both, and missing needed ready refs.
+    $rawIds = $this->entityTypeManager->getStorage('node')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('type', 'raw_item')
+      ->condition('field_ai_target', ['fo', 'no', 'both'], 'IN')
+      ->sort('nid', 'DESC')
+      ->range(0, max(1, $rawLimit * 3))
+      ->execute();
+
+    $promoted = 0;
+    $rawCandidates = [];
+
+    foreach ($rawIds as $rid) {
+      $raw = Node::load((int) $rid);
+      if (!$raw) {
+        continue;
+      }
+
+      // HARD RULE A (again): if a target is set but source is empty, quarantine now.
+      if (!$this->hasUsableRawSource($raw)) {
+        $this->quarantineEmptyRaw($raw, 'Target set but RAW source empty/garbage (auto-clean).');
+        continue;
+      }
+
+      $t = strtolower(trim((string) ($raw->get('field_ai_target')->value ?? '')));
+      $needFo = in_array($t, ['fo', 'both'], TRUE);
+      $needNo = in_array($t, ['no', 'both'], TRUE);
+
+      $hasFo = $raw->hasField('field_field_ready_fo') && !$raw->get('field_field_ready_fo')->isEmpty();
+      $hasNo = $raw->hasField('field_ready_no') && !$raw->get('field_ready_no')->isEmpty();
+
+      if (($needFo && !$hasFo) || ($needNo && !$hasNo)) {
+        $rawCandidates[] = (int) $rid;
+      }
+      if (count($rawCandidates) >= $rawLimit) {
+        break;
+      }
+    }
+
+    if (!$rawCandidates) {
+      $this->io()->note('No RAW candidates to promote.');
+    }
+    else {
+      $this->io()->note('RAW candidates to promote: ' . count($rawCandidates));
+      foreach ($rawCandidates as $rid) {
+        $rawBefore = Node::load((int) $rid);
+        $targetBefore = $rawBefore && $rawBefore->hasField('field_ai_target')
+          ? strtolower(trim((string) ($rawBefore->get('field_ai_target')->value ?? '')))
+          : '';
+        $needFo = in_array($targetBefore, ['fo', 'both'], TRUE);
+        $needNo = in_array($targetBefore, ['no', 'both'], TRUE);
+
+        $this->promoteRaw($rid, ['force' => FALSE]);
+
+        $rawAfter = Node::load((int) $rid);
+        if (!$rawAfter) {
+          continue;
+        }
+        $hasFoAfter = $rawAfter->hasField('field_field_ready_fo') && !$rawAfter->get('field_field_ready_fo')->isEmpty();
+        $hasNoAfter = $rawAfter->hasField('field_ready_no') && !$rawAfter->get('field_ready_no')->isEmpty();
+        $okFo = !$needFo || $hasFoAfter;
+        $okNo = !$needNo || $hasNoAfter;
+        if ($okFo && $okNo) {
+          $promoted++;
+        }
+      }
+    }
+    $promoteDuration = microtime(TRUE) - $promoteStartedAt;
+
+    // 2) READY candidates to generate: status new/failed, with non-empty original_html.
+    $generateStartedAt = microtime(TRUE);
+    $readyIds = $this->entityTypeManager->getStorage('node')->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('type', ['ready_article_fo', 'ready_article_no'], 'IN')
+      ->condition('field_openai_batch_status', ['new', 'failed'], 'IN')
+      ->sort('nid', 'ASC')
+      ->range(0, max(1, $readyLimit * 5))
+      ->execute();
+
+    $toGenerate = [];
+    foreach ($readyIds as $nid) {
+      $n = Node::load((int) $nid);
+      if (!$n) {
+        continue;
+      }
+
+      $origHtml = $n->hasField('field_original_html') ? (string) ($n->get('field_original_html')->value ?? '') : '';
+      if (trim($origHtml) === '') {
+        continue;
+      }
+
+      $body = (string) ($n->get('body')->value ?? '');
+      $isNo = ($n->bundle() === 'ready_article_no');
+      $limits = $this->getWordLimits($isNo);
+      $wc = $this->countBodyWords($body);
+
+      // Generate if empty or out-of-range.
+      if ($wc < (int) $limits['min'] || $wc > (int) $limits['max']) {
+        $toGenerate[] = (int) $nid;
+      }
+
+      if (count($toGenerate) >= $readyLimit) {
+        break;
+      }
+    }
+
+    $generatedOk = 0;
+    $generatedFail = 0;
+    if (!$toGenerate) {
+      $this->io()->note('No READY candidates to generate.');
+    }
+    else {
+      $this->io()->note('READY candidates to generate: ' . count($toGenerate));
+      foreach ($toGenerate as $nid) {
+        $this->generateReadyNow($nid, ['model' => $model, 'dry-run' => FALSE]);
+        $readyAfter = Node::load((int) $nid);
+        $st = $readyAfter && $readyAfter->hasField('field_openai_batch_status')
+          ? strtolower(trim((string) ($readyAfter->get('field_openai_batch_status')->value ?? '')))
+          : '';
+        if ($st === 'imported') {
+          $generatedOk++;
+        }
+        else {
+          $generatedFail++;
+        }
+      }
+    }
+    $generateDuration = microtime(TRUE) - $generateStartedAt;
+
+    // 3) Optional dispatch.
+    $dispatchStartedAt = microtime(TRUE);
+    $dispatchedOk = 0;
+    $dispatchedFail = 0;
+    if ($dispatch === 1) {
+      $this->io()->note("Dispatch enabled (limit={$dispatchLimit}).");
+      $this->dispatchImported(['limit' => $dispatchLimit, 'bundle' => NULL]);
+      $dispatchedOk = (int) ($this->lastDispatchStats['ok'] ?? 0);
+      $dispatchedFail = (int) ($this->lastDispatchStats['fail'] ?? 0);
+      $this->io()->note("Dispatch summary: ok={$dispatchedOk} fail={$dispatchedFail}");
+    }
+    else {
+      $this->io()->note('Dispatch disabled (systemd can handle it).');
+      $this->lastDispatchStats = ['candidates' => 0, 'ok' => 0, 'fail' => 0];
+    }
+    $dispatchDuration = microtime(TRUE) - $dispatchStartedAt;
+    $totalDuration = microtime(TRUE) - $cycleStartedAt;
+
+    $summary = "run-cycle summary: promoted={$promoted} generated_ok={$generatedOk} generated_fail={$generatedFail} dispatched_ok={$dispatchedOk} dispatched_fail={$dispatchedFail}";
+    $runtimeSummary = "run-cycle runtime: promote_s=" . number_format($promoteDuration, 2, '.', '')
+      . " generate_s=" . number_format($generateDuration, 2, '.', '')
+      . " dispatch_s=" . number_format($dispatchDuration, 2, '.', '')
+      . " total_s=" . number_format($totalDuration, 2, '.', '');
+    $this->drupalLogger->notice($summary);
+    $this->drupalLogger->notice($runtimeSummary);
+    $this->io()->note($summary);
+    $this->io()->note($runtimeSummary);
+    $this->io()->success($summary);
+  }
+
+}

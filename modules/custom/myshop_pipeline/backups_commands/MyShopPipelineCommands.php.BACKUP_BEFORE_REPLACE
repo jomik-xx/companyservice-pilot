@@ -1,0 +1,186 @@
+<?php
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Commands\DrushCommands;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\node\Entity\Node;
+
+/**
+ * Drush commands for promoting Raw Items to Ready Articles.
+ */
+class MyShopPipelineCommands extends DrushCommands {
+
+  /**
+   * Entity type manager.
+   *
+   * @var \Drupal\Core\Entity\EntityTypeManagerInterface
+   */
+  protected EntityTypeManagerInterface $entityTypeManager;
+
+  /**
+   * Constructor.
+   */
+  public function __construct(EntityTypeManagerInterface $entity_type_manager) {
+    parent::__construct();
+    $this->entityTypeManager = $entity_type_manager;
+  }
+
+  /**
+   * Promote a Raw Item to Ready Article(s).
+   *
+   * @command myshop:promote-raw
+   * @aliases ms-promote
+   * @param int $nid
+   *   Raw Item node ID.
+   * @usage myshop:promote-raw 410
+   *   Create Ready Article node(s) from Raw Item 410.
+   */
+  public function promoteRaw(int $nid): void {
+    /** @var \Drupal\node\Entity\Node|null $raw */
+    $raw = Node::load($nid);
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->io()->error("Node $nid is not a Raw Item or does not exist.");
+      \Drupal::logger('myshop_pipeline')->error('Node @nid is not a Raw Item or does not exist.', ['@nid' => $nid]);
+      return;
+    }
+
+    // Read routing and basic fields from Raw Item.
+    $ai_target = strtolower(trim((string) ($raw->get('field_ai_target')->value ?? 'ignore')));
+    $title = $raw->get('field_original_title')->value ?: $raw->label();
+
+    // Decide which Ready nodes to create.
+    $create_fo = in_array($ai_target, ['fo', 'both'], TRUE);
+    $create_no = in_array($ai_target, ['no', 'both'], TRUE);
+
+    if (!$create_fo && !$create_no) {
+      $this->io()->warning("AI target is '$ai_target' for Raw Item $nid. No Ready Article created.");
+      \Drupal::logger('myshop_pipeline')->notice("AI target is '@target' for Raw Item @nid. No Ready Article created.", [
+        '@target' => $ai_target,
+        '@nid' => $nid,
+      ]);
+      return;
+    }
+
+    $created_nids = [];
+    $raw_changed = FALSE;
+
+    // Copy common provenance/context fields from Raw -> Ready.
+    $copy_common = function (Node $ready) use ($raw, $nid): void {
+      // Ready -> Raw provenance reference.
+      if ($ready->hasField('field_source_raw_item')) {
+        $ready->set('field_source_raw_item', ['target_id' => $nid]);
+      }
+
+      // Copy original context fields so AI automators always have input on Ready.
+      foreach ([
+        'field_original_title',
+        'field_original_link',
+        'field_original_summary',
+        'field_original_html',
+        'field_lead_media',
+        'field_language',
+        'field_source',
+      ] as $fname) {
+        if ($ready->hasField($fname) && $raw->hasField($fname) && !$raw->get($fname)->isEmpty()) {
+          $ready->set($fname, $raw->get($fname)->getValue());
+        }
+      }
+
+      // Start unpublished; AI generation can publish later.
+      $ready->set('status', 0);
+    };
+
+    // Create FO Ready Article.
+    if ($create_fo) {
+      if ($raw->hasField('field_field_ready_fo') && !$raw->get('field_field_ready_fo')->isEmpty()) {
+        $this->io()->note("FO already exists for Raw Item $nid (field_field_ready_fo is set). Skipping FO.");
+      }
+      else {
+        $ready_fo = Node::create([
+          'type' => 'ready_article_fo',
+          'title' => $title,
+        ]);
+
+        $copy_common($ready_fo);
+
+        try {
+          $ready_fo->save();
+          $created_nids[] = $ready_fo->id();
+
+          if ($raw->hasField('field_field_ready_fo')) {
+            $raw->set('field_field_ready_fo', ['target_id' => $ready_fo->id()]);
+            $raw_changed = TRUE;
+          }
+
+          \Drupal::logger('myshop_pipeline')->info('Created Ready Article FO @ready from Raw Item @raw.', [
+            '@ready' => $ready_fo->id(),
+            '@raw' => $nid,
+          ]);
+        }
+        catch (\Throwable $e) {
+          $this->io()->error("Failed to create Ready Article FO from Raw Item $nid: " . $e->getMessage());
+          \Drupal::logger('myshop_pipeline')->error('Failed to create Ready Article FO from Raw Item @nid: @msg', [
+            '@nid' => $nid,
+            '@msg' => $e->getMessage(),
+          ]);
+        }
+      }
+    }
+
+    // Create NO Ready Article.
+    if ($create_no) {
+      if ($raw->hasField('field_ready_no') && !$raw->get('field_ready_no')->isEmpty()) {
+        $this->io()->note("NO already exists for Raw Item $nid (field_ready_no is set). Skipping NO.");
+      }
+      else {
+        $ready_no = Node::create([
+          'type' => 'ready_article_no',
+          'title' => $title,
+        ]);
+
+        $copy_common($ready_no);
+
+        try {
+          $ready_no->save();
+          $created_nids[] = $ready_no->id();
+
+          if ($raw->hasField('field_ready_no')) {
+            $raw->set('field_ready_no', ['target_id' => $ready_no->id()]);
+            $raw_changed = TRUE;
+          }
+
+          \Drupal::logger('myshop_pipeline')->info('Created Ready Article NO @ready from Raw Item @raw.', [
+            '@ready' => $ready_no->id(),
+            '@raw' => $nid,
+          ]);
+        }
+        catch (\Throwable $e) {
+          $this->io()->error("Failed to create Ready Article NO from Raw Item $nid: " . $e->getMessage());
+          \Drupal::logger('myshop_pipeline')->error('Failed to create Ready Article NO from Raw Item @nid: @msg', [
+            '@nid' => $nid,
+            '@msg' => $e->getMessage(),
+          ]);
+        }
+      }
+    }
+
+    // Save Raw Item once (dedupe references).
+    if ($raw_changed) {
+      try {
+        $raw->save();
+      }
+      catch (\Throwable $e) {
+        $this->io()->error("Created Ready node(s), but failed saving Raw Item $nid references: " . $e->getMessage());
+      }
+    }
+
+    if (!empty($created_nids)) {
+      $this->io()->success('Created Ready Article node(s): ' . implode(', ', $created_nids) . " from Raw Item $nid.");
+    }
+    else {
+      $this->io()->warning("No Ready Articles created from Raw Item $nid.");
+    }
+  }
+
+}

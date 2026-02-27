@@ -1,0 +1,719 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Commands\DrushCommands;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Logger\LoggerChannelFactoryInterface;
+use Drupal\node\Entity\Node;
+use GuzzleHttp\Exception\RequestException;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Drush commands for dispatching Ready Articles to FO/NO via JSON:API.
+ */
+final class MyShopPipelineCommands extends DrushCommands {
+
+  protected EntityTypeManagerInterface $entityTypeManager;
+
+  /** Drupal logger channel (do NOT overwrite Drush logger). */
+  private LoggerInterface $drupalLogger;
+
+  public function __construct(
+    EntityTypeManagerInterface $entityTypeManager,
+    LoggerChannelFactoryInterface $loggerFactory,
+  ) {
+    parent::__construct();
+    $this->entityTypeManager = $entityTypeManager;
+    $this->drupalLogger = $loggerFactory->get('myshop_pipeline');
+  }
+
+  // ---------------------------------------------------------------------------
+  // DISPATCH READY -> FO/NO (JSON:API)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Dispatch a Ready node to FO/NO via JSON:API.
+   *
+   * @command myshop:dispatch-ready
+   * @aliases ms-dispatch
+   * @param int $nid
+   *   Ready node ID.
+   * @option redispatch Force re-dispatch even if already dispatched
+   *
+   * @return bool
+   *   TRUE if dispatched successfully OR already dispatched (skip is OK).
+   *   FALSE if blocked/failed/missing credentials/HTTP error.
+   */
+  public function dispatchReady(int $nid, array $options = ['redispatch' => FALSE]): bool {
+    /** @var \Drupal\node\Entity\Node|null $ready */
+    $ready = Node::load($nid);
+    if (!$ready || !in_array($ready->bundle(), ['ready_article_no', 'ready_article_fo'], TRUE)) {
+      $this->io()->error("Node $nid is not a Ready Article (NO/FO) or does not exist.");
+      return FALSE;
+    }
+
+    $redispatch = !empty($options['redispatch']);
+
+    // If already dispatched and not forced: skip (treat as success).
+    if (!$redispatch && $ready->hasField('field_dispatch_status')) {
+      $st = (string) ($ready->get('field_dispatch_status')->value ?? '');
+      if ($st === 'dispatched') {
+        $this->io()->note("Ready $nid already dispatched.");
+        return TRUE;
+      }
+    }
+
+    $is_no = ($ready->bundle() === 'ready_article_no');
+
+    // ---- 1) BODY GUARDRAILS ----
+    $body_html = (string) ($ready->get('body')->value ?? '');
+    $body_plain = trim(strip_tags($body_html));
+
+    if ($body_plain === '') {
+      $this->markDispatch($ready, 'blocked', 'Body is empty.');
+      $this->io()->warning('Blocked: Body is empty.');
+      return FALSE;
+    }
+
+    $word_count = str_word_count($body_plain);
+    if ($word_count < 550) {
+      $this->markDispatch($ready, 'blocked', "Body too short ($word_count words).");
+      $this->io()->warning("Blocked: Body too short ($word_count words).");
+      return FALSE;
+    }
+
+    // ---- 2) TITLE ----
+    $ai_title = '';
+    if ($ready->hasField('field_ai_title') && !$ready->get('field_ai_title')->isEmpty()) {
+      $ai_title = trim((string) $ready->get('field_ai_title')->value);
+    }
+
+    $orig_title = '';
+    if ($ready->hasField('field_original_title') && !$ready->get('field_original_title')->isEmpty()) {
+      $orig_title = trim((string) $ready->get('field_original_title')->value);
+    }
+
+    $final_title = $ai_title !== '' ? $ai_title : ($orig_title !== '' ? $orig_title : trim((string) $ready->label()));
+    if ($final_title === '') {
+      $final_title = 'Ready Article ' . $nid;
+    }
+
+    // ---- 3) TARGET SETTINGS ----
+    $base = $is_no ? 'https://www.newsonline24.com' : 'https://fairsonline.org';
+    $endpoint_path = $is_no ? '/jsonapi/node/new_article' : '/jsonapi/node/article';
+    $endpoint = $base . $endpoint_path;
+
+    $resource_type = $is_no ? 'node--new_article' : 'node--article';
+
+    $user = getenv('MYSHOP_DISPATCH_USER') ?: '';
+    $pass = getenv('MYSHOP_DISPATCH_PASS') ?: '';
+    if ($user === '' || $pass === '') {
+      $this->markDispatch($ready, 'failed', 'Missing MYSHOP_DISPATCH_USER/PASS env vars.');
+      $this->io()->error('Missing credentials env vars MYSHOP_DISPATCH_USER/PASS');
+      return FALSE;
+    }
+
+    // ---- 4) BUILD JSON:API PAYLOAD ----
+    $attributes = [
+      'title' => $final_title,
+      'body' => [
+        'value' => $body_html,
+        'format' => 'basic_html',
+      ],
+    ];
+
+    $payload = [
+      'data' => [
+        'type' => $resource_type,
+        'attributes' => $attributes,
+      ],
+    ];
+
+    // ---- 5) POST (with one safe retry) ----
+    $attempts = 0;
+    $last_error = '';
+
+    while ($attempts < 2) {
+      $attempts++;
+
+      try {
+        $client = \Drupal::httpClient();
+        $res = $client->post($endpoint, [
+          'auth' => [$user, $pass],
+          'headers' => [
+            'Accept' => 'application/vnd.api+json',
+            'Content-Type' => 'application/vnd.api+json',
+          ],
+          'json' => $payload,
+          'timeout' => 45,
+        ]);
+
+        $code = (int) $res->getStatusCode();
+
+        if ($code === 201) {
+          $target_url = '';
+          $new_nid = NULL;
+
+          try {
+            $json = json_decode((string) $res->getBody(), TRUE);
+            $new_nid = $json['data']['attributes']['drupal_internal__nid'] ?? NULL;
+            if ($new_nid) {
+              $target_url = rtrim($base, '/') . '/node/' . $new_nid;
+            }
+          }
+          catch (\Throwable $e) {
+            // Ignore parse errors.
+          }
+
+          if ($new_nid) {
+            if ($is_no) {
+              if ($ready->hasField('field_remote_no_nid')) {
+                $ready->set('field_remote_no_nid', (int) $new_nid);
+              }
+              if ($ready->hasField('field_remote_no_url') && $target_url) {
+                $ready->set('field_remote_no_url', ['uri' => $target_url]);
+              }
+            }
+            else {
+              if ($ready->hasField('field_remote_fo_nid')) {
+                $ready->set('field_remote_fo_nid', (int) $new_nid);
+              }
+              if ($ready->hasField('field_remote_fo_url') && $target_url) {
+                $ready->set('field_remote_fo_url', ['uri' => $target_url]);
+              }
+            }
+          }
+
+          if ($ready->hasField('field_dispatched_at')) {
+            $ready->set('field_dispatched_at', gmdate('Y-m-d\TH:i:s', \Drupal::time()->getRequestTime()));
+          }
+
+          $note = $redispatch ? 'Redispatched successfully.' : 'Dispatched successfully.';
+          $this->markDispatch($ready, 'dispatched', $note);
+
+          $this->io()->success("Dispatched Ready $nid to " . ($is_no ? 'NO' : 'FO'));
+          return TRUE;
+        }
+
+        $last_error = "Unexpected HTTP status: $code";
+      }
+      catch (RequestException $e) {
+        $last_error = $e->getMessage();
+      }
+      catch (\Throwable $e) {
+        $last_error = $e->getMessage();
+      }
+    }
+
+    $this->markDispatch($ready, 'failed', "Dispatch failed after $attempts attempts: " . $last_error);
+    $this->io()->error("Dispatch failed: $last_error");
+    return FALSE;
+  }
+
+  /**
+   * Dispatch imported Ready nodes automatically to FO/NO.
+   *
+   * Dispatches Ready nodes with:
+   * - type in (ready_article_no, ready_article_fo)
+   * - field_openai_batch_status = imported
+   * - field_dispatched_at IS NULL
+   *
+   * @command myshop:dispatch-imported
+   * @usage myshop:dispatch-imported --bundle=ready_article_no --limit=50
+   * @usage myshop:dispatch-imported --bundle=ready_article_fo --limit=50
+   *
+   * @option bundle Optional: ready_article_no|ready_article_fo (restrict dispatch).
+   * @option limit  Max number of nodes to dispatch.
+   */
+  public function dispatchImported(array $options = ['limit' => 50, 'bundle' => NULL]): void {
+    $limit = (int) ($options['limit'] ?? 50);
+    if ($limit < 1) {
+      $limit = 1;
+    }
+
+    $bundle = $options['bundle'] ?? NULL;
+    $bundles = ['ready_article_no', 'ready_article_fo'];
+    if (is_string($bundle) && $bundle !== '') {
+      if (!in_array($bundle, $bundles, TRUE)) {
+        $this->io()->error("Invalid --bundle. Use ready_article_no or ready_article_fo");
+        return;
+      }
+      $bundles = [$bundle];
+    }
+
+    $storage = $this->entityTypeManager->getStorage('node');
+
+    $nids = $storage->getQuery()
+      ->accessCheck(FALSE)
+      ->condition('type', $bundles, 'IN')
+      ->condition('field_openai_batch_status', 'imported')
+      ->condition('field_dispatched_at', NULL, 'IS NULL')
+      ->sort('nid', 'ASC')
+      ->range(0, $limit)
+      ->execute();
+
+    if (empty($nids)) {
+      $this->drupalLogger->notice('No imported Ready nodes to dispatch.');
+      $this->io()->note('No imported Ready nodes to dispatch.');
+      return;
+    }
+
+    $ok = 0;
+    $fail = 0;
+
+    foreach ($nids as $nid) {
+      try {
+        $success = $this->dispatchReady((int) $nid);
+
+        if ($success) {
+          $ok++;
+          $this->drupalLogger->notice("Auto-dispatched ready nid={$nid}");
+        }
+        else {
+          $fail++;
+          $this->drupalLogger->warning("Auto-dispatch failed/blocked for ready nid={$nid}");
+        }
+      }
+      catch (\Throwable $e) {
+        $fail++;
+        $this->drupalLogger->error("Dispatch exception for ready nid={$nid}: {$e->getMessage()}");
+      }
+    }
+
+    $this->drupalLogger->notice("dispatch-imported done. ok={$ok} fail={$fail}");
+    $this->io()->success("dispatch-imported finished. ok={$ok}, fail={$fail}");
+  }
+
+  /**
+   * Save dispatch status + note on a Ready Article node (Hub/Main).
+   */
+  private function markDispatch(Node $ready, string $status, string $note): void {
+    if ($ready->hasField('field_dispatch_status')) {
+      $ready->set('field_dispatch_status', $status);
+    }
+    if ($ready->hasField('field_dispatch_note')) {
+      $ready->set('field_dispatch_note', $note);
+    }
+
+    try {
+      $ready->save();
+    }
+    catch (\Throwable $e) {
+      $this->drupalLogger->error('markDispatch failed for Ready @nid: @msg', [
+        '@nid' => $ready->id(),
+        '@msg' => $e->getMessage(),
+      ]);
+    }
+  }
+
+  /**
+   * Promote a Raw Item into Ready Article FO/NO nodes (creates nodes if missing).
+   *
+   * Creates ready_article_fo and/or ready_article_no based on field_ai_target:
+   *  - fo, no, both, ignore
+   *
+   * @command myshop:promote-raw
+   * @usage myshop:promote-raw 431
+   * @option force Force (re)create Ready nodes even if references already exist.
+   * @aliases ms-promote
+   */
+  public function promoteRaw(int $nid, array $options = ['force' => FALSE]): void {
+    $force = (bool) ($options['force'] ?? FALSE);
+
+    /** @var \Drupal\node\NodeStorageInterface $storage */
+    $storage = \Drupal::entityTypeManager()->getStorage('node');
+    /** @var \Drupal\node\Entity\Node|null $raw */
+    $raw = $storage->load($nid);
+
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->io()->error("Node $nid not found or not a raw_item.");
+      return;
+    }
+
+    $target = $raw->hasField('field_ai_target') ? ($raw->get('field_ai_target')->value ?? '') : '';
+    $target = strtolower(trim((string) $target));
+
+    if ($target === '' || $target === 'ignore') {
+      $this->io()->note("Raw Item $nid: target='$target' → nothing to promote.");
+      return;
+    }
+
+    $needFo = in_array($target, ['fo', 'both'], TRUE);
+    $needNo = in_array($target, ['no', 'both'], TRUE);
+
+    $existingFo = ($raw->hasField('field_field_ready_fo') && !$raw->get('field_field_ready_fo')->isEmpty())
+      ? (int) $raw->get('field_field_ready_fo')->target_id
+      : 0;
+
+    $existingNo = ($raw->hasField('field_ready_no') && !$raw->get('field_ready_no')->isEmpty())
+      ? (int) $raw->get('field_ready_no')->target_id
+      : 0;
+
+    // Helper: copy fields if present.
+    $copyIf = function(\Drupal\node\Entity\Node $src, \Drupal\node\Entity\Node $dst, string $field): void {
+      if (!$src->hasField($field) || $src->get($field)->isEmpty()) {
+        return;
+      }
+      if (!$dst->hasField($field)) {
+        return;
+      }
+      // Copy full field values (works for link/text/reference).
+      $dst->set($field, $src->get($field)->getValue());
+    };
+
+    // Helper: reset OpenAI batch fields.
+    $resetBatch = function(\Drupal\node\Entity\Node $n): void {
+      $setEmpty = function(string $f) use ($n): void {
+        if ($n->hasField($f)) {
+          $n->set($f, NULL);
+        }
+      };
+      $setEmpty('field_openai_batch_id');
+      $setEmpty('field_openai_batch_input_file_id');
+      $setEmpty('field_openai_batch_output_file_i');
+      $setEmpty('field_openai_batch_error');
+      $setEmpty('field_openai_batch_error_file');
+      $setEmpty('field_openai_batch_result');
+      if ($n->hasField('field_openai_batch_attempts')) {
+        $n->set('field_openai_batch_attempts', 0);
+      }
+      if ($n->hasField('field_openai_batch_status')) {
+        $n->set('field_openai_batch_status', 'new');
+      }
+    };
+
+    // --- FO ---
+    if ($needFo) {
+      if ($existingFo && !$force) {
+        $this->io()->note("FO already exists for Raw $nid (ready_fo=$existingFo). Skipping (use --force to recreate).");
+      }
+      else {
+        if ($existingFo && $force) {
+          $old = $storage->load($existingFo);
+          if ($old) {
+            $old->delete();
+          }
+          $existingFo = 0;
+          if ($raw->hasField('field_field_ready_fo')) {
+            $raw->set('field_field_ready_fo', NULL);
+          }
+        }
+
+        /** @var \Drupal\node\Entity\Node $readyFo */
+        $readyFo = \Drupal\node\Entity\Node::create([
+          'type' => 'ready_article_fo',
+          'title' => ($raw->hasField('field_original_title') ? ($raw->get('field_original_title')->value ?? '') : '') ?: ("Ready FO from Raw $nid"),
+          'status' => 1,
+        ]);
+
+        // Copy original fields from raw to ready.
+        $copyIf($raw, $readyFo, 'field_original_title');
+        $copyIf($raw, $readyFo, 'field_original_html');
+        $copyIf($raw, $readyFo, 'field_original_summary');
+        $copyIf($raw, $readyFo, 'field_original_link');
+        $copyIf($raw, $readyFo, 'field_lead_media');
+        $copyIf($raw, $readyFo, 'field_source');
+
+        // Link back to raw.
+        if ($readyFo->hasField('field_source_raw_item')) {
+          $readyFo->set('field_source_raw_item', ['target_id' => $raw->id()]);
+        }
+
+        $resetBatch($readyFo);
+        $readyFo->save();
+
+        if ($raw->hasField('field_field_ready_fo')) {
+          $raw->set('field_field_ready_fo', ['target_id' => $readyFo->id()]);
+        }
+
+        $this->io()->success("Created ready_article_fo nid=".$readyFo->id()." for Raw $nid.");
+      }
+    }
+
+    // --- NO ---
+    if ($needNo) {
+      if ($existingNo && !$force) {
+        $this->io()->note("NO already exists for Raw $nid (ready_no=$existingNo). Skipping (use --force to recreate).");
+      }
+      else {
+        if ($existingNo && $force) {
+          $old = $storage->load($existingNo);
+          if ($old) {
+            $old->delete();
+          }
+          $existingNo = 0;
+          if ($raw->hasField('field_ready_no')) {
+            $raw->set('field_ready_no', NULL);
+          }
+        }
+
+        /** @var \Drupal\node\Entity\Node $readyNo */
+        $readyNo = \Drupal\node\Entity\Node::create([
+          'type' => 'ready_article_no',
+          'title' => ($raw->hasField('field_original_title') ? ($raw->get('field_original_title')->value ?? '') : '') ?: ("Ready NO from Raw $nid"),
+          'status' => 1,
+        ]);
+
+        $copyIf($raw, $readyNo, 'field_original_title');
+        $copyIf($raw, $readyNo, 'field_original_html');
+        $copyIf($raw, $readyNo, 'field_original_summary');
+        $copyIf($raw, $readyNo, 'field_original_link');
+        $copyIf($raw, $readyNo, 'field_lead_media');
+        $copyIf($raw, $readyNo, 'field_source');
+
+        if ($readyNo->hasField('field_source_raw_item')) {
+          $readyNo->set('field_source_raw_item', ['target_id' => $raw->id()]);
+        }
+
+        $resetBatch($readyNo);
+        $readyNo->save();
+
+        if ($raw->hasField('field_ready_no')) {
+          $raw->set('field_ready_no', ['target_id' => $readyNo->id()]);
+        }
+
+        $this->io()->success("Created ready_article_no nid=".$readyNo->id()." for Raw $nid.");
+      }
+    }
+
+    $raw->save();
+    $this->io()->note("Raw $nid updated with ready references.");
+  }
+
+  /**
+   * Generate a Ready Article immediately (synchronous OpenAI call).
+   *
+   * Updates:
+   * - field_ai_title
+   * - body
+   * - field_meta_description
+   * - field_seo_keywords
+   * - field_openai_batch_status = imported
+   *
+   * @command myshop:generate-ready-now
+   * @usage myshop:generate-ready-now 439 --model=gpt-4o-mini
+   * @option model OpenAI model (e.g. gpt-4o-mini, gpt-4.1-mini, gpt-5-mini ...)
+   * @option dry-run Do not save node, just print parsed result lengths.
+   * @aliases ms-gen
+   */
+  public function generateReadyNow(int $nid, array $options = ['model' => 'gpt-4o-mini', 'dry-run' => FALSE]): void {
+    $dry = (bool) ($options['dry-run'] ?? FALSE);
+    $model = (string) ($options['model'] ?? 'gpt-4o-mini');
+
+    /** @var \Drupal\node\Entity\Node|null $n */
+    $n = \Drupal\node\Entity\Node::load($nid);
+    if (!$n || !in_array($n->bundle(), ['ready_article_fo', 'ready_article_no'], TRUE)) {
+      $this->io()->error("nid=$nid not found or not a Ready Article (FO/NO).");
+      return;
+    }
+
+    // Get API key (settings.php preferred; env fallback).
+    $key = (string) \Drupal\Core\Site\Settings::get('openai_api_key', '');
+    if ($key === '') {
+      $key = (string) (getenv('OPENAI_API_KEY') ?: '');
+    }
+    if ($key === '') {
+      $this->io()->error("Missing OpenAI API key. Set \$settings['openai_api_key'] in settings.php OR export OPENAI_API_KEY for the web6 CLI user.");
+      return;
+    }
+
+    $isFo = ($n->bundle() === 'ready_article_fo');
+    $tz = new \DateTimeZone('Europe/Berlin');
+    $today = (new \DateTimeImmutable('now', $tz))->format('F j, Y');
+
+    $origHtml = $n->hasField('field_original_html') ? (string) ($n->get('field_original_html')->value ?? '') : '';
+    $origTitle = $n->hasField('field_original_title') ? (string) ($n->get('field_original_title')->value ?? '') : '';
+    $origLink = '';
+    if ($n->hasField('field_original_link') && !$n->get('field_original_link')->isEmpty()) {
+      $origLink = (string) ($n->get('field_original_link')->uri ?? '');
+    }
+
+    if (trim($origHtml) === '') {
+      $this->io()->error("nid=$nid has empty field_original_html, cannot generate.");
+      return;
+    }
+
+    // Minimal, stable JSON contract for parsing.
+    $system = $isFo
+      ? "You are a senior B2B journalist for fairsonline.org. Output MUST be valid JSON only."
+      : "You are an experienced consumer magazine editor for newsonline24.com. Output MUST be valid JSON only.";
+
+    $user = ($isFo
+      ? "Write a professional B2B news article based ONLY on the source below.\n"
+      : "Write a friendly consumer news/lifestyle article based ONLY on the source below.\n"
+    );
+
+    $user .= "Return a JSON object with EXACT keys:\n";
+    $user .= "ai_title, body, meta_description, seo_keywords\n\n";
+    $user .= "Rules:\n";
+    $user .= "- body must start with an H1 title line, then a dateline line:\n";
+    $user .= "  SHERIDAN, WYOMING – {$today} – [first sentence continues]\n";
+    $user .= "- body length: 500–650 words\n";
+    $user .= "- Include a natural CTA at end referencing the original link if present\n";
+    $user .= "- Do NOT invent facts. Use the source as truth.\n\n";
+    $user .= "Original title: {$origTitle}\n";
+    $user .= "Original link: {$origLink}\n";
+    $user .= "Original source (HTML/text):\n";
+    $user .= $origHtml;
+
+    /** @var \GuzzleHttp\ClientInterface $http */
+    $http = \Drupal::httpClient();
+
+    try {
+      $resp = $http->request('POST', 'https://api.openai.com/v1/responses', [
+        'headers' => [
+          'Authorization' => "Bearer {$key}",
+          'Content-Type' => 'application/json',
+        ],
+        'json' => [
+          'model' => $model,
+          'input' => [
+            ['role' => 'system', 'content' => $system],
+            ['role' => 'user', 'content' => $user],
+          ],
+          'text' => [
+            'format' => ['type' => 'json_object'],
+          ],
+        ],
+        'timeout' => 120,
+      ]);
+    }
+    catch (\Throwable $e) {
+      $this->io()->error("OpenAI request failed: ".$e->getMessage());
+      if ($n->hasField('field_openai_batch_error')) {
+        $n->set('field_openai_batch_error', $e->getMessage());
+      }
+      if (!$dry) {
+        if ($n->hasField('field_openai_batch_status')) {
+          $n->set('field_openai_batch_status', 'failed');
+        }
+        $n->save();
+      }
+      return;
+    }
+
+    $raw = (string) $resp->getBody();
+    $data = json_decode($raw, TRUE);
+
+    // Extract the JSON text payload robustly (works for gpt-5-mini output structure).
+    $jsonText = is_array($data) ? $this->extractResponsesOutputText($data) : NULL;
+
+    if (!$jsonText) {
+      $this->io()->error("Could not extract JSON text from OpenAI response. Storing raw response into field_openai_batch_error.");
+      if ($n->hasField('field_openai_batch_error')) {
+        $n->set('field_openai_batch_error', substr($raw, 0, 20000));
+      }
+      if (!$dry) {
+        if ($n->hasField('field_openai_batch_status')) {
+          $n->set('field_openai_batch_status', 'failed');
+        }
+        $n->save();
+      }
+      return;
+    }
+
+    $out = json_decode($jsonText, TRUE);
+    if (!is_array($out)) {
+      $this->io()->error("Model did not return valid JSON object. Storing text into field_openai_batch_error.");
+      if ($n->hasField('field_openai_batch_error')) {
+        $n->set('field_openai_batch_error', substr($jsonText, 0, 20000));
+      }
+      if (!$dry) {
+        if ($n->hasField('field_openai_batch_status')) {
+          $n->set('field_openai_batch_status', 'failed');
+        }
+        $n->save();
+      }
+      return;
+    }
+
+    $aiTitle = (string) ($out['ai_title'] ?? '');
+    $body = (string) ($out['body'] ?? '');
+    $meta = (string) ($out['meta_description'] ?? '');
+    $keywords = (string) ($out['seo_keywords'] ?? '');
+
+    $this->io()->note("Parsed: ai_title_len=".strlen($aiTitle)." body_len=".strlen(strip_tags($body))." meta_len=".strlen($meta)." kw_len=".strlen($keywords));
+
+    if ($dry) {
+      return;
+    }
+
+    if ($n->hasField('field_ai_title')) {
+      $n->set('field_ai_title', $aiTitle);
+    }
+
+    if ($n->hasField('body')) {
+      $n->set('body', [
+        'value' => $body,
+        'format' => 'basic_html',
+      ]);
+    }
+
+    if ($n->hasField('field_meta_description')) {
+      $n->set('field_meta_description', $meta);
+    }
+    if ($n->hasField('field_seo_keywords')) {
+      $n->set('field_seo_keywords', $keywords);
+    }
+
+    if ($n->hasField('field_openai_last_model')) {
+      $n->set('field_openai_last_model', $model);
+    }
+    if ($n->hasField('field_openai_mode')) {
+      $n->set('field_openai_mode', 'direct');
+    }
+    if ($n->hasField('field_openai_batch_status')) {
+      $n->set('field_openai_batch_status', 'imported');
+    }
+
+    // Clear previous errors if any.
+    foreach (['field_openai_batch_error', 'field_openai_batch_error_file'] as $f) {
+      if ($n->hasField($f)) {
+        $n->set($f, NULL);
+      }
+    }
+
+    $n->save();
+    $this->io()->success("Generated content for nid=$nid (".$n->bundle().") and set batch_status=imported.");
+  }
+
+  /**
+   * Extract the model output text from Responses API payload (robust across models).
+   *
+   * Supports:
+   * - top-level output_text
+   * - output[] items with type=message and content[] entries with type=output_text
+   * - models that prepend a reasoning block before message block
+   */
+  private function extractResponsesOutputText(array $data): ?string {
+    // 1) Some responses include output_text at top-level.
+    if (!empty($data['output_text']) && is_string($data['output_text'])) {
+      return $data['output_text'];
+    }
+
+    // 2) Standard Responses API structure: output[] -> message -> content[] -> output_text
+    if (!empty($data['output']) && is_array($data['output'])) {
+      foreach ($data['output'] as $out) {
+        if (!is_array($out)) {
+          continue;
+        }
+
+        // Many models: message items contain content[] with output_text.
+        if (!empty($out['content']) && is_array($out['content'])) {
+          foreach ($out['content'] as $c) {
+            if (is_array($c) && ($c['type'] ?? '') === 'output_text' && !empty($c['text']) && is_string($c['text'])) {
+              return $c['text'];
+            }
+          }
+        }
+      }
+    }
+
+    // Nothing found.
+    return NULL;
+  }
+
+}

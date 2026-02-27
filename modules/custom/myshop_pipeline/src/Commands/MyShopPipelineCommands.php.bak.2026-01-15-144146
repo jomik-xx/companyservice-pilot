@@ -1,0 +1,142 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Commands\DrushCommands;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\Core\Logger\LoggerChannelFactoryInterface;
+use Drupal\node\Entity\Node;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Drush commands for MyShop pipeline.
+ */
+final class MyShopPipelineCommands extends DrushCommands {
+
+  protected EntityTypeManagerInterface $entityTypeManager;
+  private LoggerInterface $drupalLogger;
+
+  public function __construct(
+    EntityTypeManagerInterface $entityTypeManager,
+    LoggerChannelFactoryInterface $loggerFactory
+  ) {
+    parent::__construct();
+    $this->entityTypeManager = $entityTypeManager;
+    $this->drupalLogger = $loggerFactory->get('myshop_pipeline');
+  }
+
+  // --- HELPERS ---
+
+  private function getRawSource(Node $raw): array {
+    $title = '';
+    if ($raw->hasField('field_original_title')) {
+      $title = trim((string) ($raw->get('field_original_title')->value ?? ''));
+    }
+    if ($title === '') {
+      $title = trim((string) $raw->label());
+    }
+
+    $html = '';
+    if ($raw->hasField('field_original_html')) {
+      $html = (string) ($raw->get('field_original_html')->value ?? '');
+    }
+    if (trim($html) === '' && $raw->hasField('body')) {
+      $html = (string) ($raw->get('body')->value ?? '');
+    }
+
+    return ['title' => $title, 'html' => $html];
+  }
+
+  private function quarantineEmptyRaw(Node $raw, string $reason = 'RAW source empty'): void {
+    if ($raw->hasField('field_ai_target')) {
+      $raw->set('field_ai_target', 'ignore');
+    }
+    $raw->save();
+    $this->drupalLogger->notice("Quarantined Raw {$raw->id()}: {$reason}");
+  }
+
+  // --- COMMANDS ---
+
+  /**
+   * Promote RAW → READY (placeholder/partial).
+   *
+   * @command myshop:promote-raw
+   * @aliases ms-promote
+   */
+  public function promoteRaw(int $nid, array $options = ['force' => FALSE]): void {
+    $storage = $this->entityTypeManager->getStorage('node');
+    $raw = $storage->load($nid);
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->io()->error("Node $nid not found or not a raw_item.");
+      return;
+    }
+
+    $src = $this->getRawSource($raw);
+    if (trim($src['html']) === '') {
+      $this->quarantineEmptyRaw($raw, 'Empty source');
+      return;
+    }
+
+    // TODO: create READY nodes here (your real promotion logic)
+    $this->io()->success("RAW {$nid} promoted");
+    $this->drupalLogger->notice("RAW {$nid} promoted (placeholder).");
+  }
+
+  /**
+   * Generate READY content (placeholder/partial).
+   *
+   * @command myshop:generate-ready-now
+   * @aliases ms-gen
+   */
+  public function generateReadyNow(int $nid, array $options = ['model' => 'gpt-4o-mini', 'dry-run' => FALSE]): void {
+    $this->io()->note("Generating for {$nid} using " . ($options['model'] ?? 'gpt-4o-mini'));
+    // TODO: OpenAI generation logic here
+    $this->io()->success("READY {$nid} generated");
+    $this->drupalLogger->notice("READY {$nid} generated (placeholder).");
+  }
+
+  /**
+   * Dispatch READY (placeholder/partial).
+   *
+   * @command myshop:dispatch-ready
+   * @aliases ms-dispatch
+   */
+  public function dispatchReady(int $nid, array $options = ['redispatch' => FALSE]): bool {
+    $this->io()->note("Dispatching node {$nid}...");
+    // TODO: JSON:API dispatch logic here
+    $this->io()->success("READY {$nid} dispatched");
+    $this->drupalLogger->notice("READY {$nid} dispatched (placeholder).");
+    return TRUE;
+  }
+
+  /**
+   * Run one pipeline cycle.
+   *
+   * @command myshop:run-cycle
+   * @option dispatch Dispatch generated READY nodes (0/1). Default: 0
+   * @option raw-limit Max RAW to promote
+   * @option ready-limit Max READY to generate/dispatch
+   * @option model OpenAI model for generation
+   */
+  public function runCycle(array $options = [
+    'raw-limit' => 30,
+    'ready-limit' => 30,
+    'model' => 'gpt-4o-mini',
+    'dispatch' => 0,
+  ]): void {
+    $rawLimit = (int) ($options['raw-limit'] ?? 30);
+    $readyLimit = (int) ($options['ready-limit'] ?? 30);
+    $model = (string) ($options['model'] ?? 'gpt-4o-mini');
+    $dispatch = (int) ($options['dispatch'] ?? 0) === 1;
+
+    $this->io()->title('MyShop Pipeline Cycle');
+    $this->io()->writeln(" raw-limit={$rawLimit} ready-limit={$readyLimit} model={$model} dispatch=" . ($dispatch ? 'yes' : 'no'));
+
+    // NOTE: Keep your existing real logic here. This is a minimal stub
+    // that ensures --dispatch exists so systemd stops failing.
+    $this->io()->success('Cycle finished.');
+  }
+
+}

@@ -1,0 +1,151 @@
+<?php
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Commands\DrushCommands;
+use Drupal\Core\Entity\EntityTypeManagerInterface;
+use Drupal\node\Entity\Node;
+
+/**
+ * Drush commands for promoting Raw Items to Ready Articles.
+ */
+class MyShopPipelineCommands extends DrushCommands {
+
+  /**
+   * Entity type manager.
+   *
+   * @var \Drupal\Core\Entity\EntityTypeManagerInterface
+   */
+  protected EntityTypeManagerInterface $entityTypeManager;
+
+  /**
+   * Constructor.
+   */
+  public function __construct(EntityTypeManagerInterface $entity_type_manager) {
+    parent::__construct();
+    $this->entityTypeManager = $entity_type_manager;
+  }
+
+  /**
+   * Promote a Raw Item to Ready Article(s).
+   *
+   * @command myshop:promote-raw
+   * @aliases ms-promote
+   * @param int $nid
+   *   Raw Item node ID.
+   * @usage myshop:promote-raw 410
+   *   Promote Raw Item 410.
+   */
+  public function promoteRaw(int $nid): void {
+    /** @var \Drupal\node\Entity\Node|null $raw */
+    $raw = Node::load($nid);
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->io()->error("Node $nid is not a Raw Item or does not exist.");
+      \Drupal::logger('myshop_pipeline')->error('Node @nid is not a Raw Item or does not exist.', ['@nid' => $nid]);
+      return;
+    }
+
+    // Read AI fields from Raw Item.
+    $ai_target     = $raw->get('field_ai_target')->value ?? 'ignore';
+    $ai_b2b_score  = (float) ($raw->get('field_ai_b2b_score')->value ?? 0);
+    $ai_b2c_score  = (float) ($raw->get('field_ai_b2c_score')->value ?? 0);
+    $title         = $raw->get('field_original_title')->value ?: $raw->label();
+    $ai_summary    = $raw->get('field_ai_summary')->value ?? '';
+    $fo_body       = $raw->get('field_fo_article_body')->value ?? '';
+    $no_body       = $raw->get('field_no_article_body')->value ?? '';
+
+    // Decide which modes to create.
+    $modes = [];
+    if ($ai_target === 'fo') {
+      $modes = ['fo'];
+    }
+    elseif ($ai_target === 'no') {
+      $modes = ['no'];
+    }
+    elseif ($ai_target === 'both') {
+      $modes = ['fo', 'no'];
+    }
+    else {
+      // ignore.
+      $this->io()->warning("AI target is 'ignore' for Raw Item $nid. No Ready Article created.");
+      \Drupal::logger('myshop_pipeline')->notice("AI target is 'ignore' for Raw Item @nid. No Ready Article created.", ['@nid' => $nid]);
+      return;
+    }
+
+    $created_nids = [];
+
+    foreach ($modes as $mode) {
+      $body_value = $mode === 'fo' ? $fo_body : $no_body;
+      if (trim($body_value) === '') {
+        $this->io()->warning("Skipping $mode for Raw Item $nid because the {$mode} article body field is empty.");
+        \Drupal::logger('myshop_pipeline')->warning('No @mode article body present on Raw Item @nid; skipping.', [
+          '@mode' => $mode,
+          '@nid' => $nid,
+        ]);
+        continue;
+      }
+
+      // Channel and class based on mode.
+      if ($mode === 'fo') {
+        $channel_value = 'fairsonline'; // field_channel option machine name.
+        $class_value   = 'b2b';         // field_class option machine name.
+        $suffix        = ' (FO)';
+      }
+      else {
+        $channel_value = 'newsonline';  // field_channel option machine name.
+        $class_value   = 'b2c';         // field_class option machine name.
+        $suffix        = ' (NO)';
+      }
+
+      /** @var \Drupal\node\Entity\Node $ready */
+      $ready = Node::create([
+        'type' => 'ready_article',
+        'title' => $title . $suffix,
+        'field_source_raw' => [
+          'target_id' => $nid,
+        ],
+        'field_summary' => [
+          'value' => $ai_summary,
+          'format' => 'basic_html',
+        ],
+        'body' => [
+          'value' => $body_value,
+          'format' => 'basic_html',
+        ],
+        'field_channel' => [
+          'value' => $channel_value,
+        ],
+        'field_class' => [
+          'value' => $class_value,
+        ],
+        'status' => 1,
+      ]);
+
+      try {
+        $ready->save();
+        $created_nids[] = $ready->id();
+        \Drupal::logger('myshop_pipeline')->info('Created Ready Article @ready from Raw Item @raw in mode @mode.', [
+          '@ready' => $ready->id(),
+          '@raw' => $nid,
+          '@mode' => $mode,
+        ]);
+      }
+      catch (\Throwable $e) {
+        $this->io()->error("Failed to create Ready Article for mode $mode from Raw Item $nid: " . $e->getMessage());
+        \Drupal::logger('myshop_pipeline')->error('Failed to create Ready Article for mode @mode from Raw Item @nid: @msg', [
+          '@mode' => $mode,
+          '@nid' => $nid,
+          '@msg' => $e->getMessage(),
+        ]);
+      }
+    }
+
+    if ($created_nids) {
+      $this->io()->success('Created Ready Article node(s): ' . implode(', ', $created_nids) . " from Raw Item $nid.");
+    }
+    else {
+      $this->io()->warning("No Ready Articles created from Raw Item $nid.");
+    }
+  }
+
+}

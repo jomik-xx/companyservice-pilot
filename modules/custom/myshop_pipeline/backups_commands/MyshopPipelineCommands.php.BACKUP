@@ -1,0 +1,125 @@
+<?php
+
+namespace Drupal\myshop_pipeline\Commands;
+
+use Drush\Attributes as CLI;
+use Drush\Commands\DrushCommands;
+use Drupal\node\Entity\Node;
+
+/**
+ * Drush commands for the MyShop hub pipeline.
+ */
+final class MyshopPipelineCommands extends DrushCommands {
+
+  /**
+   * Promote a Raw Item into one or more Ready Articles.
+   */
+  #[CLI\Command(name: 'myshop:promote-raw', aliases: ['ms-pr'])]
+  #[CLI\Argument(name: 'raw_nid', description: 'Node ID of the Raw Item to promote')]
+  #[CLI\Usage(name: 'myshop:promote-raw 410', description: 'Create Ready Article node(s) from Raw Item 410')]
+  public function promoteRaw(int $raw_nid): void {
+    $raw = Node::load($raw_nid);
+
+    if (!$raw || $raw->bundle() !== 'raw_item') {
+      $this->logger()->error("Node {$raw_nid} is not a Raw Item.");
+      return;
+    }
+
+    // AI target: FO, NO, both, ignore.
+    $target = $raw->get('field_ai_target')->value ?? 'ignore';
+
+    if ($target === 'ignore') {
+      $this->logger()->warning("AI target is 'ignore' for Raw Item {$raw_nid}. No Ready Article created.");
+      return;
+    }
+
+    $created = [];
+
+    // FO-Artikel erzeugen.
+    if (in_array($target, ['FO', 'both'], TRUE)) {
+      $nid = $this->createReadyArticle($raw, 'FO');
+      if ($nid) {
+        $created[] = $nid;
+      }
+    }
+
+    // NO-Artikel erzeugen.
+    if (in_array($target, ['NO', 'both'], TRUE)) {
+      $nid = $this->createReadyArticle($raw, 'NO');
+      if ($nid) {
+        $created[] = $nid;
+      }
+    }
+
+    if ($created) {
+      $this->logger()->success(sprintf(
+        'Created Ready Article node(s): %s from Raw Item %d.',
+        implode(', ', $created),
+        $raw_nid
+      ));
+    }
+    else {
+      $this->logger()->warning("No Ready Article created for Raw Item {$raw_nid}.");
+    }
+  }
+
+  /**
+   * Helper: Creates a single Ready Article node for FO or NO.
+   *
+   * @param \Drupal\node\Entity\Node $raw
+   *   The Raw Item node.
+   * @param string $target
+   *   'FO' or 'NO'.
+   *
+   * @return int|null
+   *   The new Ready Article node ID, or NULL on failure.
+   */
+  protected function createReadyArticle(Node $raw, string $target): ?int {
+    // Channel + Target site mapping.
+    $channel = $target === 'FO' ? 'FairsOnline' : 'NewsOnline';
+
+    // Welches Feld enthält den von der AI generierten Artikel?
+    $body_field = $target === 'FO' ? 'field_fo_article_body' : 'field_no_article_body';
+    $body_value = $raw->get($body_field)->value ?? '';
+
+    if ($body_value === '') {
+      $this->logger()->warning("Missing {$body_field} on Raw Item {$raw->id()}; skipping {$target} Ready Article.");
+      return NULL;
+    }
+
+    // Titel und Summary aus dem Raw Item.
+    $title = $raw->get('field_original_title')->value ?? '';
+    $summary = $raw->get('field_original_summary')->value
+      ?? $raw->get('field_ai_meta_summary')->value
+      ?? '';
+
+    /** @var \Drupal\node\Entity\Node $ready */
+    $ready = Node::create([
+      'type' => 'ready_article',
+      'title' => $title,
+      'field_source_raw' => $raw->id(),
+      'field_channel' => $channel,
+      'field_target_site' => $target,
+      'body' => [
+        'value' => $body_value,
+        'format' => 'basic_html',
+      ],
+      'field_summary' => [
+        'value' => $summary,
+        'format' => 'basic_html',
+      ],
+      'status' => 1,
+    ]);
+
+    // Lead Image übernehmen, falls vorhanden.
+    if (!$raw->get('field_lead_media')->isEmpty()) {
+      $ready->set('field_lead_media', $raw->get('field_lead_media')->target_id);
+    }
+
+    // Platz für spätere Taxonomie-Übernahme, falls nötig.
+
+    $ready->save();
+    return (int) $ready->id();
+  }
+
+}

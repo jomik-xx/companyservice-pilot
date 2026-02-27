@@ -1,0 +1,7 @@
+myshop_pipeline.dashboard:
+  path: '/admin/content/myshop-pipeline-dashboard'
+  defaults:
+    _title: 'MyShop Pipeline Dashboard'
+    _controller: '\Drupal\myshop_pipeline\Controller\MyShopPipelineDashboardController::overview'
+  requirements:
+    _permission: 'access content'

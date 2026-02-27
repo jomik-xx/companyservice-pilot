@@ -1,0 +1,8 @@
+name: 'MyShop Pipeline'
+type: module
+description: 'Promotes Raw Items to Ready Articles (FO/NO) based on AI fields.'
+core_version_requirement: ^10 || ^11
+package: 'MyShop'
+version: 1.0
+dependencies:
+  - drupal:node

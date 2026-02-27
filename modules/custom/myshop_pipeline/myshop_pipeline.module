@@ -1,0 +1,109 @@
+<?php
+
+declare(strict_types=1);
+
+use Drupal\Core\Form\FormStateInterface;
+use Drupal\node\NodeInterface;
+use Symfony\Component\Process\Process;
+
+/**
+ * Add a dedicated "Generate now" action on READY edit forms.
+ */
+function myshop_pipeline_form_node_ready_article_fo_edit_form_alter(array &$form, FormStateInterface $form_state): void {
+  _myshop_pipeline_add_generate_now_button($form, $form_state);
+}
+
+/**
+ * Add a dedicated "Generate now" action on READY edit forms.
+ */
+function myshop_pipeline_form_node_ready_article_no_edit_form_alter(array &$form, FormStateInterface $form_state): void {
+  _myshop_pipeline_add_generate_now_button($form, $form_state);
+}
+
+/**
+ * Shared helper to inject the button once.
+ */
+function _myshop_pipeline_add_generate_now_button(array &$form, FormStateInterface $form_state): void {
+  if (empty($form['actions']) || !is_array($form['actions'])) {
+    return;
+  }
+
+  $form['actions']['myshop_generate_now'] = [
+    '#type' => 'submit',
+    '#value' => t('Generate now'),
+    '#submit' => ['myshop_pipeline_generate_now_submit'],
+    '#weight' => 25,
+    '#button_type' => 'secondary',
+  ];
+}
+
+/**
+ * Submit handler for the explicit "Generate now" action.
+ */
+function myshop_pipeline_generate_now_submit(array &$form, FormStateInterface $form_state): void {
+  $form_object = $form_state->getFormObject();
+  if (!$form_object || !method_exists($form_object, 'getEntity')) {
+    \Drupal::messenger()->addError(t('Generate now failed: no node entity on form.'));
+    return;
+  }
+
+  $node = $form_object->getEntity();
+  if (!$node instanceof NodeInterface) {
+    \Drupal::messenger()->addError(t('Generate now failed: invalid entity type.'));
+    return;
+  }
+
+  if (!in_array($node->bundle(), ['ready_article_fo', 'ready_article_no'], TRUE)) {
+    \Drupal::messenger()->addError(t('Generate now is only available for READY article nodes.'));
+    return;
+  }
+
+  // Ensure latest editor changes are persisted before generation.
+  $node = $form_object->buildEntity($form, $form_state);
+
+  if ($node->hasField('field_openai_batch_status')) {
+    $node->set('field_openai_batch_status', 'new');
+  }
+  if ($node->hasField('field_dispatch_status')) {
+    $node->set('field_dispatch_status', 'needs_review');
+  }
+  if ($node->hasField('field_openai_batch_error')) {
+    $node->set('field_openai_batch_error', NULL);
+  }
+  $node->save();
+
+  $drupalRoot = \Drupal::root();
+  $cmd = ['./vendor/bin/drush', 'myshop:generate-ready-now', (string) $node->id(), '--model=gpt-5-mini', '-v'];
+  $process = new Process($cmd, $drupalRoot);
+  $process->setTimeout(240);
+
+  try {
+    $process->run();
+  }
+  catch (\Throwable $e) {
+    \Drupal::logger('myshop_pipeline')->error('Generate now process exception for nid @nid: @msg', [
+      '@nid' => $node->id(),
+      '@msg' => $e->getMessage(),
+    ]);
+    \Drupal::messenger()->addError(t('Generation failed: @msg', ['@msg' => $e->getMessage()]));
+    $form_state->setRedirect('entity.node.edit_form', ['node' => $node->id()]);
+    return;
+  }
+
+  if ($process->isSuccessful()) {
+    \Drupal::messenger()->addStatus(t('Generated. Reload page.'));
+  }
+  else {
+    $stderr = trim($process->getErrorOutput());
+    $stdout = trim($process->getOutput());
+    $tail = mb_substr($stderr !== '' ? $stderr : $stdout, 0, 400);
+    \Drupal::logger('myshop_pipeline')->error('Generate now failed for nid @nid. Output: @out', [
+      '@nid' => $node->id(),
+      '@out' => $stderr !== '' ? $stderr : $stdout,
+    ]);
+    \Drupal::messenger()->addError(t('Generation failed. @tail', ['@tail' => $tail]));
+  }
+
+  // Stay on edit form so the user sees generated fields after reload.
+  $form_state->setRedirect('entity.node.edit_form', ['node' => $node->id()]);
+}

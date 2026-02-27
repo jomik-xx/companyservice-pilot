@@ -1,0 +1,6 @@
+myshop_pipeline.dashboard:
+  title: 'MyShop Pipeline Dashboard'
+  description: 'Daily pipeline counters for RAW, READY and dispatch statuses.'
+  route_name: myshop_pipeline.dashboard
+  parent: system.admin_content
+  weight: 40

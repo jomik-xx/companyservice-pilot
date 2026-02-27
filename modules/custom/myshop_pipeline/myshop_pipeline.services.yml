@@ -1,0 +1,8 @@
+services:
+  myshop_pipeline.manager:
+    class: Drupal\myshop_pipeline\MyShopPipelineManager
+    arguments:
+      - '@entity_type.manager'
+      - '@http_client'
+      - '@logger.factory'
+      - '@settings'
