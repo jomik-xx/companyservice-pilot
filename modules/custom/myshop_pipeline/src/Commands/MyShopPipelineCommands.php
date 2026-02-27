@@ -2730,6 +2730,9 @@ final class MyShopPipelineCommands extends DrushCommands {
       $body = $this->normalizePublishBodyStructure($body);
     }
 
+    // Enforce dateline contract deterministically before downstream validation.
+    $body = $this->ensureReviewDateline($body);
+
     // Safety cleanup: learn-more stays in dedicated field, not in body.
     $body = preg_replace('/<a\b[^>]*>(.*?)<\/a>/is', '$1', $body) ?? $body;
     $body = preg_replace('/https?:\/\/\S+/i', '', $body) ?? $body;
@@ -4909,9 +4912,14 @@ final class MyShopPipelineCommands extends DrushCommands {
       return $bodyHtml;
     }
     $body = $this->normalizePublishBodyStructure($body);
-    if (preg_match('/SHERIDAN,\s*WYOMING\s*[–-]\s*[A-Za-z]+\s+\d{1,2},\s+\d{4}\s*[–-]/u', strip_tags($body))) {
+    $datelinePattern = '/SHERIDAN,\s*WYOMING\s*[–-]\s*[A-Za-z]+\s+\d{1,2},\s+\d{4}\s*[–-]/u';
+    $plain = trim(preg_replace('/\s+/', ' ', strip_tags($body)) ?? strip_tags($body));
+    $prefix = mb_substr($plain, 0, 320);
+    if (preg_match($datelinePattern, $prefix)) {
       return $body;
     }
+    // If dateline exists later in body, move it to the contract position near top.
+    $body = preg_replace($datelinePattern, ' ', $body, 1) ?? $body;
 
     $today = (new \DateTimeImmutable('now', new \DateTimeZone('Europe/Berlin')))->format('F j, Y');
     $dateline = 'SHERIDAN, WYOMING – ' . $today . ' –';
@@ -5357,7 +5365,10 @@ final class MyShopPipelineCommands extends DrushCommands {
 
     // 3) Dateline gate.
     $plainBody = $this->getReadyPlainBody($ready);
-    $prefix = mb_substr($plainBody, 0, 260);
+    $plainBody = preg_replace('/^\x{FEFF}/u', '', $plainBody) ?? $plainBody;
+    $plainBody = str_replace("\xC2\xA0", ' ', $plainBody);
+    $plainBody = preg_replace('/\s+/', ' ', $plainBody) ?? $plainBody;
+    $prefix = mb_substr(trim($plainBody), 0, 600);
     $datelinePattern = '/SHERIDAN,\s*WYOMING\s*[–-]\s*[A-Za-z]+\s+\d{1,2},\s+\d{4}\s*[–-]/u';
     if (!preg_match($datelinePattern, $prefix)) {
       $codes[] = 'dateline_format_invalid';
