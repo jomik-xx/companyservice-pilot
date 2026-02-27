@@ -581,11 +581,39 @@ final class MyShopPipelineCommands extends DrushCommands {
   }
 
   /**
+   * True when an OpenAI error text indicates billing/quota exhaustion.
+   */
+  private function isQuotaExhaustedReason(string $reason): bool {
+    $r = strtolower(trim($reason));
+    if ($r === '') {
+      return FALSE;
+    }
+    $needles = [
+      'insufficient_quota',
+      'exceeded your current quota',
+      'check your plan and billing',
+      'billing details',
+      'quota exceeded',
+      'quota limit',
+    ];
+    foreach ($needles as $n) {
+      if (str_contains($r, $n)) {
+        return TRUE;
+      }
+    }
+    return FALSE;
+  }
+
+  /**
    * Returns true for failures that should be retried automatically.
    */
   private function isTransientFailureReason(string $reason): bool {
     $r = strtolower(trim($reason));
     if ($r === '') {
+      return FALSE;
+    }
+    // Billing/plan exhaustion is not transient at runtime; avoid retry storms.
+    if ($this->isQuotaExhaustedReason($r)) {
       return FALSE;
     }
     $needles = [
@@ -641,7 +669,7 @@ final class MyShopPipelineCommands extends DrushCommands {
    * Budget knob: max generations per run-cycle.
    */
   private function getMaxGenerationsPerCycle(): int {
-    return $this->getIntKnob('myshop_pipeline.max_generations_per_cycle', 'MYSHOP_MAX_GENERATIONS_PER_CYCLE', 30, 0, 1000);
+    return $this->getIntKnob('myshop_pipeline.max_generations_per_cycle', 'MYSHOP_MAX_GENERATIONS_PER_CYCLE', 10, 0, 1000);
   }
 
   /**
@@ -655,14 +683,28 @@ final class MyShopPipelineCommands extends DrushCommands {
    * Budget knob: max retry generations per hour.
    */
   private function getOpenaiMaxRetriesHourly(): int {
-    return $this->getIntKnob('myshop_pipeline.openai_max_retries_hourly', 'MYSHOP_OPENAI_MAX_RETRIES_HOURLY', 40, 1, 5000);
+    return $this->getIntKnob('myshop_pipeline.openai_max_retries_hourly', 'MYSHOP_OPENAI_MAX_RETRIES_HOURLY', 8, 1, 5000);
   }
 
   /**
    * Circuit breaker cooldown minutes for 429/5xx.
    */
   private function getOpenaiCircuitBreakerMinutes(): int {
-    return $this->getIntKnob('myshop_pipeline.openai_circuit_breaker_minutes', 'MYSHOP_OPENAI_CIRCUIT_BREAKER_MINUTES', 30, 1, 240);
+    return $this->getIntKnob('myshop_pipeline.openai_circuit_breaker_minutes', 'MYSHOP_OPENAI_CIRCUIT_BREAKER_MINUTES', 60, 1, 240);
+  }
+
+  /**
+   * Retry backoff base minutes for transient generation failures.
+   */
+  private function getTransientBackoffBaseMinutes(): int {
+    return $this->getIntKnob('myshop_pipeline.openai_retry_base_minutes', 'MYSHOP_OPENAI_RETRY_BASE_MINUTES', self::TRANSIENT_BACKOFF_BASE_MIN, 1, 240);
+  }
+
+  /**
+   * Retry backoff max minutes for transient generation failures.
+   */
+  private function getTransientBackoffMaxMinutes(): int {
+    return $this->getIntKnob('myshop_pipeline.openai_retry_max_minutes', 'MYSHOP_OPENAI_RETRY_MAX_MINUTES', 240, 1, 720);
   }
 
   /**
@@ -783,6 +825,9 @@ final class MyShopPipelineCommands extends DrushCommands {
       'minimum_facts_not_met',
       'generated body violates strict word count',
       'source thin signal',
+      'insufficient_quota',
+      'exceeded your current quota',
+      'billing details',
     ];
     foreach ($needles as $n) {
       if (str_contains($r, $n)) {
@@ -2125,6 +2170,14 @@ final class MyShopPipelineCommands extends DrushCommands {
       catch (RequestException $e) {
         $code = $e->getResponse() ? (int) $e->getResponse()->getStatusCode() : 0;
         $msg = trim((string) $e->getMessage());
+        $respBody = $e->getResponse() ? (string) $e->getResponse()->getBody() : '';
+        $reasonText = trim($msg . ' ' . $respBody);
+        if ($code === 429 && $this->isQuotaExhaustedReason($reasonText)) {
+          $trip = $this->tripOpenaiCircuitBreaker('insufficient_quota');
+          $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $trip['until']);
+          $lastErr = "OpenAI request failed: insufficient_quota; circuit_breaker_until={$untilIso}";
+          break;
+        }
         if ($code === 429 || $code >= 500) {
           $trip = $this->tripOpenaiCircuitBreaker('http_' . $code);
           $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $trip['until']);
@@ -4896,6 +4949,15 @@ final class MyShopPipelineCommands extends DrushCommands {
     }
     catch (RequestException $e) {
       $code = $e->getResponse() ? (int) $e->getResponse()->getStatusCode() : 0;
+      $msg = trim((string) $e->getMessage());
+      $respBody = $e->getResponse() ? (string) $e->getResponse()->getBody() : '';
+      $reasonText = trim($msg . ' ' . $respBody);
+      if ($code === 429 && $this->isQuotaExhaustedReason($reasonText)) {
+        $trip = $this->tripOpenaiCircuitBreaker('insufficient_quota');
+        $untilIso = gmdate('Y-m-d\\TH:i:s\\Z', (int) $trip['until']);
+        $result['error'] = 'tone_request_failed_insufficient_quota_until_' . $untilIso;
+        return $result;
+      }
       if ($code === 429 || $code >= 500) {
         $this->tripOpenaiCircuitBreaker('tone_http_' . $code);
       }
@@ -6022,7 +6084,9 @@ final class MyShopPipelineCommands extends DrushCommands {
             $n->save();
             continue;
           }
-          $backoffMin = min(self::TRANSIENT_BACKOFF_BASE_MIN * (int) (2 ** max(0, $attempts - 1)), 240);
+          $backoffBase = $this->getTransientBackoffBaseMinutes();
+          $backoffMax = $this->getTransientBackoffMaxMinutes();
+          $backoffMin = min($backoffBase * (int) (2 ** max(0, $attempts - 1)), $backoffMax);
           $ageSec = max(0, time() - (int) $n->getChangedTime());
           if ($ageSec < ($backoffMin * 60)) {
             $skippedRetryBackoff++;
